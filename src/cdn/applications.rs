@@ -103,116 +103,208 @@ fn values_equal(left: &Value, right: &Value, key: bool) -> bool {
     }
 }
 
-pub(super) fn hex_content(mut text: &str, offset: usize) -> Result<Vec<u8>, Error> {
+pub(super) const HEX_TABLE: [u8; 256] = {
+    let mut table = [0xffu8; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        table[b as usize] = b - b'0';
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'f' {
+        table[b as usize] = b - b'a' + 10;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'F' {
+        table[b as usize] = b - b'A' + 10;
+        b += 1;
+    }
+    table
+};
+
+const B64_TABLE: [u8; 256] = {
+    let mut table = [0xffu8; 256];
+    let mut b = b'A';
+    while b <= b'Z' {
+        table[b as usize] = b - b'A';
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'z' {
+        table[b as usize] = b - b'a' + 26;
+        b += 1;
+    }
+    let mut b = b'0';
+    while b <= b'9' {
+        table[b as usize] = b - b'0' + 52;
+        b += 1;
+    }
+    table[b'+' as usize] = 62;
+    table[b'-' as usize] = 62;
+    table[b'/' as usize] = 63;
+    table[b'_' as usize] = 63;
+    table
+};
+
+pub(super) fn hex_content(text: &str, offset: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    let mut high = None;
-    while let Some(&byte) = text.as_bytes().first() {
-        match byte {
-            b' ' | b'\n' => text = &text[1..],
-            b'#' => {
-                let (comment, rest) = text.split_once('\n').unwrap_or((text, ""));
-                if comment.bytes().any(|b| b < b' ') {
-                    return Err(Error::Syntax(offset));
+    hex_content_into(text, &mut bytes, offset)?;
+    Ok(bytes)
+}
+
+pub(super) fn hex_content_into(
+    text: &str,
+    bytes: &mut Vec<u8>,
+    offset: usize,
+) -> Result<(), Error> {
+    let raw = text.as_bytes();
+    bytes.reserve(raw.len() / 2);
+    let mut i = 0usize;
+    let mut high = 0xffu8;
+
+    while i < raw.len() {
+        let byte = raw[i];
+        let digit = HEX_TABLE[byte as usize];
+        if digit != 0xff {
+            i += 1;
+            if high == 0xff {
+                // Fast pair: consecutive hex digits (the common case).
+                if let Some(&next) = raw.get(i) {
+                    let lo = HEX_TABLE[next as usize];
+                    if lo != 0xff {
+                        bytes.push((digit << 4) | lo);
+                        i += 1;
+                        continue;
+                    }
                 }
-                text = rest;
+                high = digit;
+            } else {
+                bytes.push((high << 4) | digit);
+                high = 0xff;
+            }
+            continue;
+        }
+        match byte {
+            b' ' | b'\n' => i += 1,
+            b'#' => {
+                i += 1;
+                while i < raw.len() && raw[i] != b'\n' {
+                    if raw[i] < b' ' {
+                        return Err(Error::Syntax(offset));
+                    }
+                    i += 1;
+                }
+                if i < raw.len() {
+                    i += 1;
+                }
             }
             b'/' => {
-                if text.starts_with("//") {
+                let rest = &text[i..];
+                if rest.starts_with("//") {
                     return Err(Error::Syntax(offset));
                 }
-                let (comment, rest) = if let Some(block) = text.strip_prefix("/*") {
+                let (comment, after) = if let Some(block) = rest.strip_prefix("/*") {
                     block.split_once("*/")
                 } else {
-                    text[1..].split_once('/')
+                    rest[1..].split_once('/')
                 }
                 .ok_or(Error::Syntax(offset))?;
                 if comment.bytes().any(|b| b < b' ' && b != b'\n') {
                     return Err(Error::Syntax(offset));
                 }
-                text = rest;
+                i = raw.len() - after.len();
             }
-            _ => {
-                let digit = char::from(byte).to_digit(16).ok_or(Error::Syntax(offset))? as u8;
-                text = &text[1..];
-                match high.take() {
-                    Some(hi) => bytes.push(hi << 4 | digit),
-                    None => high = Some(digit),
-                }
-            }
+            _ => return Err(Error::Syntax(offset)),
         }
     }
-    if high.is_some() {
+    if high != 0xff {
         return Err(Error::Syntax(offset));
     }
-    Ok(bytes)
+    Ok(())
 }
 
 pub(super) fn base64_content(content: &str, offset: usize) -> Result<Vec<u8>, Error> {
-    let mut filtered = Vec::new();
-    let mut chars = content.char_indices();
-    while let Some((idx, ch)) = chars.next() {
-        match ch {
-            '\n' | ' ' => {}
-            '#' => {
-                for (i, next) in chars.by_ref() {
-                    if next == '\n' {
-                        break;
-                    }
-                    if next < ' ' {
-                        return Err(Error::Syntax(offset.saturating_sub(content.len()) + i));
-                    }
-                }
-            }
-            '=' => filtered.push(64),
-            _ => {
-                let Some(value) = b64_value(ch) else {
-                    return Err(Error::Syntax(offset.saturating_sub(content.len()) + idx));
-                };
-                filtered.push(value);
-            }
-        }
-    }
-
-    if let Some(first_pad) = filtered.iter().position(|&value| value == 64) {
-        if filtered[first_pad..].iter().any(|&value| value != 64) {
-            return Err(Error::semantic(offset, "invalid base64 padding"));
-        }
-        let pad_count = filtered.len() - first_pad;
-        if pad_count > 2 || filtered.len() % 4 != 0 {
-            return Err(Error::semantic(offset, "invalid base64 padding"));
-        }
-        match (first_pad % 4, pad_count) {
-            (2, 2) | (3, 1) => filtered.truncate(first_pad),
-            _ => return Err(Error::semantic(offset, "invalid base64 padding")),
-        }
-    } else if filtered.len() % 4 == 1 {
-        return Err(Error::semantic(offset, "invalid base64 length"));
-    }
-
     let mut out = Vec::new();
-    for chunk in filtered.chunks(4) {
-        let a = chunk[0];
-        let b = *chunk
-            .get(1)
-            .ok_or_else(|| Error::semantic(offset, "invalid base64"))?;
-        if a == 64 || b == 64 {
-            return Err(Error::semantic(offset, "invalid base64 padding"));
+    base64_content_into(content, &mut out, offset)?;
+    Ok(out)
+}
+
+pub(super) fn base64_content_into(
+    content: &str,
+    out: &mut Vec<u8>,
+    offset: usize,
+) -> Result<(), Error> {
+    let raw = content.as_bytes();
+    out.reserve(raw.len() * 3 / 4);
+    let mut quad = [0u8; 4];
+    let mut qlen = 0usize;
+    let mut pad = 0usize;
+    let mut i = 0usize;
+
+    while i < raw.len() {
+        let byte = raw[i];
+        let val = B64_TABLE[byte as usize];
+        if val != 0xff {
+            if pad > 0 {
+                return Err(Error::semantic(offset, "invalid base64 padding"));
+            }
+            quad[qlen] = val;
+            qlen += 1;
+            if qlen == 4 {
+                out.extend_from_slice(&[
+                    (quad[0] << 2) | (quad[1] >> 4),
+                    (quad[1] << 4) | (quad[2] >> 2),
+                    (quad[2] << 6) | quad[3],
+                ]);
+                qlen = 0;
+            }
+            i += 1;
+            continue;
         }
-        out.push((a << 2) | (b >> 4));
-        if let Some(&c) = chunk.get(2) {
-            if c == 64 {
-                continue;
-            }
-            out.push((b << 4) | (c >> 2));
-            if let Some(&d) = chunk.get(3) {
-                if d == 64 {
-                    continue;
+        match byte {
+            b' ' | b'\n' => i += 1,
+            b'#' => {
+                i += 1;
+                while i < raw.len() && raw[i] != b'\n' {
+                    if raw[i] < b' ' {
+                        return Err(Error::Syntax(offset));
+                    }
+                    i += 1;
                 }
-                out.push((c << 6) | d);
+                if i < raw.len() {
+                    i += 1;
+                }
             }
+            b'=' => {
+                pad += 1;
+                i += 1;
+            }
+            _ => return Err(Error::Syntax(offset)),
         }
     }
-    Ok(out)
+
+    match (qlen, pad) {
+        (0, 0) => {}
+        (2, 0 | 2) => {
+            if quad[1] & 0x0f != 0 {
+                return Err(Error::semantic(offset, "invalid base64 padding"));
+            }
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+        }
+        (3, 0 | 1) => {
+            if quad[2] & 0x03 != 0 {
+                return Err(Error::semantic(offset, "invalid base64 padding"));
+            }
+            out.extend_from_slice(&[
+                (quad[0] << 2) | (quad[1] >> 4),
+                (quad[1] << 4) | (quad[2] >> 2),
+            ]);
+        }
+        (_, p) if p > 0 => return Err(Error::semantic(offset, "invalid base64 padding")),
+        _ => return Err(Error::semantic(offset, "invalid base64 length")),
+    }
+    Ok(())
 }
 
 pub(super) fn append_indefinite_string_chunk(
@@ -235,31 +327,23 @@ pub(super) fn append_indefinite_string_chunk(
     }
 
     if want_major == 3 {
-        match crate::de::value_from_slice(&encoded)? {
-            Value::Text(..) => {}
-            Value::Bytes(bytes) => {
-                core::str::from_utf8(&bytes)
-                    .map_err(|_| Error::semantic(offset, "ilts argument is not UTF-8"))?;
-            }
-            _ => unreachable!("string major type decoded as non-string value"),
-        }
+        let mut decoder = crate::core::Decoder::from(encoded.as_slice());
+        let len = match decoder.pull()? {
+            crate::core::Header::Bytes(Some(len)) | crate::core::Header::Text(Some(len)) => len,
+            _ => return Err(Error::Syntax(offset)),
+        };
+        let payload = encoded
+            .get(decoder.offset()..)
+            .filter(|slice| slice.len() == len)
+            .ok_or(Error::Syntax(offset))?;
+        core::str::from_utf8(payload)
+            .map_err(|_| Error::semantic(offset, "ilts argument is not UTF-8"))?;
     }
 
     let mut encoded = encoded;
     encoded[0] = (want_major << 5) | (head & 0x1f);
     out.extend_from_slice(&encoded);
     Ok(())
-}
-
-fn b64_value(ch: char) -> Option<u8> {
-    match ch {
-        'A'..='Z' => Some(ch as u8 - b'A'),
-        'a'..='z' => Some(ch as u8 - b'a' + 26),
-        '0'..='9' => Some(ch as u8 - b'0' + 52),
-        '+' | '-' => Some(62),
-        '/' | '_' => Some(63),
-        _ => None,
-    }
 }
 
 pub(super) fn one_text_arg(prefix: &str, args: Vec<Arg>, offset: usize) -> Result<String, Error> {

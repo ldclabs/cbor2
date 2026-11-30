@@ -8,8 +8,10 @@ use crate::ser::StructShape;
 // Struct field keys follow the same COSE-style rule as the streaming
 // serializer: fields named in the container's key table become integer
 // keys.
-fn field_key(keys: &str, key: &'static str) -> Value {
-    match crate::ser::key_for_field(keys, key) {
+fn field_key(keys: &'static str, cursor: &mut &'static str, key: &'static str) -> Value {
+    let (mapped, next) = crate::ser::key_for_field_cursor(keys, cursor, key);
+    *cursor = next;
+    match mapped {
         Some(n) => Value::Integer(Integer::try_from(n).expect("field keys are in range")),
         None => key.into(),
     }
@@ -103,6 +105,7 @@ struct Named<T> {
     data: T,
     tag: Option<Tagged>,
     keys: &'static str,
+    key_cursor: &'static str,
 }
 
 struct Tagged {
@@ -127,9 +130,15 @@ impl StructFields {
             StructShape::Array => Self::Array(Vec::with_capacity(length)),
         }
     }
-    fn push(&mut self, keys: &str, key: &'static str, value: Value) {
+    fn push(
+        &mut self,
+        keys: &'static str,
+        cursor: &mut &'static str,
+        key: &'static str,
+        value: Value,
+    ) {
         match self {
-            Self::Map(items) => items.push((field_key(keys, key), value)),
+            Self::Map(items) => items.push((field_key(keys, cursor, key), value)),
             Self::Array(items) => items.push(value),
         }
     }
@@ -144,6 +153,7 @@ impl StructFields {
 struct StructMap {
     data: StructFields,
     keys: &'static str,
+    key_cursor: &'static str,
     tag: Option<u64>,
 }
 
@@ -300,6 +310,7 @@ impl ser::Serializer for Serializer<()> {
                 _ => None,
             },
             keys: "",
+            key_cursor: "",
         }))
     }
 
@@ -318,12 +329,14 @@ impl ser::Serializer for Serializer<()> {
         length: usize,
     ) -> Result<Self::SerializeStruct, Error> {
         let marker = crate::ser::parse_struct_marker(name);
+        let keys = marker.as_ref().map_or("", |marker| marker.keys);
         Ok(Serializer(StructMap {
             data: StructFields::new(
                 marker.as_ref().map_or(StructShape::Map, |m| m.shape),
                 length,
             ),
-            keys: marker.as_ref().map_or("", |marker| marker.keys),
+            keys,
+            key_cursor: keys,
             tag: marker.as_ref().and_then(|marker| marker.tag),
         }))
     }
@@ -337,6 +350,7 @@ impl ser::Serializer for Serializer<()> {
         length: usize,
     ) -> Result<Self::SerializeStructVariant, Error> {
         let marker = crate::ser::parse_struct_marker(name);
+        let keys = marker.as_ref().map_or("", |marker| marker.keys);
         Ok(Serializer(Named {
             name: variant,
             data: StructFields::new(
@@ -344,7 +358,8 @@ impl ser::Serializer for Serializer<()> {
                 length,
             ),
             tag: None,
-            keys: marker.map_or("", |marker| marker.keys),
+            keys,
+            key_cursor: keys,
         }))
     }
 
@@ -482,7 +497,9 @@ impl ser::SerializeStruct for Serializer<StructMap> {
         value: &U,
     ) -> Result<(), Error> {
         let value = Value::serialized(value)?;
-        self.0.data.push(self.0.keys, key, value);
+        self.0
+            .data
+            .push(self.0.keys, &mut self.0.key_cursor, key, value);
         Ok(())
     }
 
@@ -503,7 +520,9 @@ impl ser::SerializeStructVariant for Serializer<Named<StructFields>> {
         value: &U,
     ) -> Result<(), Error> {
         let value = Value::serialized(value)?;
-        self.0.data.push(self.0.keys, key, value);
+        self.0
+            .data
+            .push(self.0.keys, &mut self.0.key_cursor, key, value);
         Ok(())
     }
 

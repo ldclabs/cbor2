@@ -566,8 +566,13 @@ fn json_sequences_cross_buffers_and_keep_strict_boundaries() {
     assert_eq!(stream.next().unwrap().unwrap().as_map().unwrap().len(), 2);
     assert_eq!(stream.next().unwrap().unwrap(), 0.into());
     assert!(stream.next().is_none());
-    let invalid = format!("{}truefalse", " ".repeat(capacity - 4));
-    let out = run(&["encode", "--json"], invalid.as_bytes());
-    assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
+    for invalid in [
+        "truefalse".to_owned(),
+        "42x".to_owned(),
+        format!("{}truefalse", " ".repeat(capacity - 4)),
+    ] {
+        let out = run(&["encode", "--json"], invalid.as_bytes());
+        assert_eq!(out.status.code(), Some(1), "{invalid:?}");
+        assert!(out.stdout.is_empty(), "{invalid:?}");
+    }
 }

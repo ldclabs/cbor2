@@ -9,18 +9,18 @@ use crate::core::{f64_to_f16, f64_to_f32, tag, Encoder, Header};
 use crate::de::{Error, DEFAULT_RECURSION_LIMIT};
 
 use super::applications::{
-    append_indefinite_string_chunk, base64_content, concat_strings, hex_content, one_bytes_arg,
-    one_text_arg, same_args,
+    append_indefinite_string_chunk, base64_content, base64_content_into, concat_strings,
+    hex_content, hex_content_into, one_bytes_arg, one_text_arg, same_args,
 };
 #[cfg(feature = "cdn-cri")]
 use super::cri::cri_atom;
 use super::datetime::datetime_atom;
-use super::encode::{write_definite_bytes, write_definite_text, write_uint};
+use super::encode::{encode_uint, write_definite_bytes, write_definite_text, write_uint};
 use super::float::float_atom;
 #[cfg(feature = "cdn-hash")]
 use super::hash::{hash_args, hash_atom};
 use super::ip::ip_atom;
-use super::number::{is_app_char_any, is_tag_uint, parse_hex_float, parse_integer, strip_sign};
+use super::number::{is_app_byte_any, is_tag_uint, parse_hex_float, parse_integer, strip_sign};
 use super::types::{Arg, Atom, Indicator};
 
 pub(super) fn item_to_vec(input: &str) -> Result<Vec<u8>, Error> {
@@ -100,6 +100,31 @@ impl<'a> Parser<'a> {
         Error::semantic(self.pos, msg)
     }
 
+    fn bytes(&self) -> &'a [u8] {
+        self.input.as_bytes()
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.pos).copied()
+    }
+
+    fn eat_byte(&mut self, byte: u8) -> bool {
+        if self.peek_byte() == Some(byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_byte(&mut self, byte: u8) -> Result<(), Error> {
+        if self.eat_byte(byte) {
+            Ok(())
+        } else {
+            Err(self.syntax())
+        }
+    }
+
     fn starts_with(&self, s: &str) -> bool {
         self.rest().starts_with(s)
     }
@@ -131,33 +156,49 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn skip_comment(&mut self, close: &str) -> Result<(), Error> {
+        let end = self.rest().find(close).ok_or_else(|| self.syntax())?;
+        if let Some(invalid) = self.rest()[..end]
+            .bytes()
+            .position(|b| b < b' ' && b != b'\t' && b != b'\n')
+        {
+            return Err(Error::Syntax(self.pos + invalid));
+        }
+        self.pos += end + close.len();
+        Ok(())
+    }
+
     fn consume_ws(&mut self) -> Result<bool, Error> {
         let start = self.pos;
+        let bytes = self.bytes();
 
         loop {
-            while matches!(self.peek(), Some('\t' | '\n' | ' ')) {
-                self.bump();
+            while let Some(&b) = bytes.get(self.pos) {
+                if matches!(b, b'\t' | b'\n' | b' ') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
             }
 
-            let close = if self.eat("#") {
-                "\n"
-            } else if self.eat("/*") {
-                "*/"
-            } else if self.starts_with("//") {
-                return Err(self.syntax());
-            } else if self.eat("/") {
-                "/"
-            } else {
-                break;
-            };
-            let end = self.rest().find(close).ok_or_else(|| self.syntax())?;
-            if let Some(invalid) = self.rest()[..end]
-                .bytes()
-                .position(|b| b < b' ' && b != b'\t' && b != b'\n')
-            {
-                return Err(Error::Syntax(self.pos + invalid));
+            match bytes.get(self.pos) {
+                Some(b'#') => {
+                    self.pos += 1;
+                    self.skip_comment("\n")?;
+                }
+                Some(b'/') => {
+                    if bytes.get(self.pos + 1) == Some(&b'*') {
+                        self.pos += 2;
+                        self.skip_comment("*/")?;
+                    } else if bytes.get(self.pos + 1) == Some(&b'/') {
+                        return Err(self.syntax());
+                    } else {
+                        self.pos += 1;
+                        self.skip_comment("/")?;
+                    }
+                }
+                _ => break,
             }
-            self.pos += end + close.len();
         }
 
         Ok(self.pos != start)
@@ -168,13 +209,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_spec(&mut self) -> Indicator {
-        if !self.eat("_") {
+        if !self.eat_byte(b'_') {
             return Indicator::None;
         }
 
         let start = self.pos;
-        while matches!(self.peek(), Some('_' | '0'..='9' | 'A'..='Z' | 'a'..='z')) {
-            self.bump();
+        let bytes = self.bytes();
+        while let Some(&b) = bytes.get(self.pos) {
+            if b == b'_' || b.is_ascii_alphanumeric() {
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
         match &self.input[start..self.pos] {
             "" => Indicator::Indefinite,
@@ -192,7 +238,7 @@ impl<'a> Parser<'a> {
     // separated by a comma or by blank space and comments.
     fn list_end(&mut self, close: Option<&str>) -> Result<bool, Error> {
         let spaced = self.consume_ws()?;
-        let comma = self.eat(",");
+        let comma = self.eat_byte(b',');
         if comma {
             self.skip_ws()?;
         }
@@ -248,31 +294,51 @@ impl<'a> Parser<'a> {
         }
 
         self.skip_ws()?;
-        let Some(ch) = self.peek() else {
+        let Some(b) = self.peek_byte() else {
             return Err(self.syntax());
         };
 
-        match ch {
-            '[' => self.array(out, depth - 1),
-            '{' => self.map(out, depth - 1),
-            '"' | '\'' | '`' | '<' => {
-                let atom = self.string_atom(ch, depth - 1)?;
+        match b {
+            b'[' => self.array(out, depth - 1),
+            b'{' => self.map(out, depth - 1),
+            b'"' => {
+                let text = self.quoted_string_cow(b'"')?;
                 let spec = self.parse_spec();
-                self.emit_atom(out, atom, spec)
+                self.emit_text(out, &text, spec)
             }
-            '(' if self.starts_with("(_") => self.stream_string(out, depth - 1),
-            '-' | '.' | '0'..='9' => self.number_or_tag(out, depth - 1),
-            'A'..='Z' | 'a'..='z' => self.word_item(out, depth - 1),
+            b'\'' => {
+                let text = self.quoted_string_cow(b'\'')?;
+                let spec = self.parse_spec();
+                self.emit_bytes(out, text.as_bytes(), spec)
+            }
+            b'`' => {
+                let text = self.raw_string_str()?;
+                let spec = self.parse_spec();
+                self.emit_text(out, text, spec)
+            }
+            b'<' => {
+                self.expect("<<")?;
+                let bytes = self.sequence_to_vec(Some(">>"), depth - 1)?;
+                let spec = self.parse_spec();
+                self.emit_bytes(out, &bytes, spec)
+            }
+            b'(' if self.starts_with("(_") => self.stream_string(out, depth - 1),
+            b'-' | b'.' | b'0'..=b'9' => self.number_or_tag(out, depth - 1),
+            b'A'..=b'Z' | b'a'..=b'z' => self.word_item(out, depth - 1),
             _ => Err(self.syntax()),
         }
     }
 
-    fn string_atom(&mut self, ch: char, depth: usize) -> Result<Atom, Error> {
-        match ch {
-            '"' => self.quoted_string('"').map(Atom::Text),
-            '\'' => Ok(Atom::Bytes(self.quoted_string('\'')?.into_bytes())),
-            '`' => self.raw_string().map(Atom::Text),
-            '<' => {
+    fn string_atom(&mut self, b: u8, depth: usize) -> Result<Atom, Error> {
+        match b {
+            b'"' => self
+                .quoted_string_cow(b'"')
+                .map(|s| Atom::Text(s.into_owned())),
+            b'\'' => self
+                .quoted_string_cow(b'\'')
+                .map(|s| Atom::Bytes(s.into_owned().into_bytes())),
+            b'`' => self.raw_string_str().map(|s| Atom::Text(s.to_string())),
+            b'<' => {
                 self.expect("<<")?;
                 self.sequence_to_vec(Some(">>"), depth).map(Atom::Bytes)
             }
@@ -281,23 +347,23 @@ impl<'a> Parser<'a> {
     }
 
     fn array(&mut self, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
-        self.expect("[")?;
+        self.expect_byte(b'[')?;
         self.container(out, 4, "]", |parser, body| parser.item(body, depth))
     }
 
     fn map(&mut self, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
-        self.expect("{")?;
+        self.expect_byte(b'{')?;
         self.container(out, 5, "}", |parser, body| {
             parser.item(body, depth)?;
             parser.skip_ws()?;
-            parser.expect(":")?;
+            parser.expect_byte(b':')?;
             parser.item(body, depth)
         })
     }
 
-    // Parses the entries of an array or map after its opening bracket. An
-    // indefinite container streams into `out`; a definite one buffers its
-    // entries until their count, and so the header, is known.
+    // Parses the entries of an array or map after its opening bracket.
+    // Definite containers write directly into `out` after reserving 1 byte
+    // for the common small header, shifting only when the header is wider.
     fn container(
         &mut self,
         out: &mut Vec<u8>,
@@ -307,22 +373,17 @@ impl<'a> Parser<'a> {
     ) -> Result<(), Error> {
         let spec = self.parse_spec();
         let spaced = self.consume_ws()?;
-        if spec != Indicator::None && !spaced && !matches!(self.peek(), Some(']' | '}')) {
+        if spec != Indicator::None && !spaced && !matches!(self.peek_byte(), Some(b']' | b'}')) {
             return Err(self.syntax());
         }
 
         let indefinite = spec == Indicator::Indefinite;
-        let mut body = Vec::new();
-        let target = if indefinite {
-            out.push((major << 5) | 31);
-            &mut *out
-        } else {
-            &mut body
-        };
+        let header_pos = out.len();
+        out.push(if indefinite { (major << 5) | 31 } else { 0 });
         let mut count = 0usize;
         if !self.eat(close) {
             loop {
-                entry(self, target)?;
+                entry(self, out)?;
                 count += 1;
                 if self.list_end(Some(close))? {
                     break;
@@ -332,10 +393,34 @@ impl<'a> Parser<'a> {
 
         if indefinite {
             out.push(0xff);
+            Ok(())
         } else {
-            self.write_len(out, major, count as u64, spec)?;
-            out.extend_from_slice(&body);
+            self.patch_header(out, header_pos, 1, major, count as u64, spec)
         }
+    }
+
+    fn patch_header(
+        &self,
+        out: &mut Vec<u8>,
+        header_pos: usize,
+        reserved: usize,
+        major: u8,
+        value: u64,
+        spec: Indicator,
+    ) -> Result<(), Error> {
+        let mut header = [0u8; 9];
+        let header_len = encode_uint(&mut header, major, value, spec)
+            .map_err(|msg| Error::semantic(self.pos, msg.to_string()))?;
+        let body_start = header_pos + reserved;
+        let body_end = out.len();
+        if header_len > reserved {
+            out.resize(body_end + (header_len - reserved), 0);
+            out.copy_within(body_start..body_end, header_pos + header_len);
+        } else if header_len < reserved {
+            out.copy_within(body_start..body_end, header_pos + header_len);
+            out.truncate(body_end - (reserved - header_len));
+        }
+        out[header_pos..header_pos + header_len].copy_from_slice(&header[..header_len]);
         Ok(())
     }
 
@@ -354,15 +439,15 @@ impl<'a> Parser<'a> {
         let header = out.len();
         out.push(0);
         loop {
-            let ch = self.peek().ok_or_else(|| self.syntax())?;
-            let atom = if matches!(ch, 'h' | 'b') {
+            let b = self.peek_byte().ok_or_else(|| self.syntax())?;
+            let atom = if matches!(b, b'h' | b'b') {
                 let prefix = self.app_prefix()?;
                 if !matches!(prefix, "h" | "b64") {
                     return Err(self.syntax());
                 }
                 self.prefixed(prefix, depth - 1)?
             } else {
-                self.string_atom(ch, depth - 1)?
+                self.string_atom(b, depth - 1)?
             };
             let indefinite_header = match atom {
                 Atom::Bytes(_) => 0x5f,
@@ -384,33 +469,78 @@ impl<'a> Parser<'a> {
     }
 
     fn word_item(&mut self, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
-        for (name, value) in [("false", 20), ("true", 21), ("null", 22), ("undefined", 23)] {
-            if self.keyword(name) {
-                return Ok(Encoder::from(out).simple(value)?);
+        match self.peek_byte() {
+            Some(b'f') if self.keyword("false") => return Ok(Encoder::from(out).simple(20)?),
+            Some(b't') if self.keyword("true") => return Ok(Encoder::from(out).simple(21)?),
+            Some(b'n') if self.keyword("null") => return Ok(Encoder::from(out).simple(22)?),
+            Some(b'u') if self.keyword("undefined") => return Ok(Encoder::from(out).simple(23)?),
+            Some(b'I') if self.keyword("Infinity") => {
+                let spec = self.parse_spec();
+                return self.emit_atom(out, Atom::Float(f64::INFINITY), spec);
             }
-        }
-        if self.keyword("Infinity") {
-            let spec = self.parse_spec();
-            return self.emit_atom(out, Atom::Float(f64::INFINITY), spec);
-        }
-        if self.keyword("NaN") {
-            let spec = self.parse_spec();
-            return self.emit_atom(out, Atom::Float(f64::NAN), spec);
-        }
-        if self.eat("simple(") {
-            self.skip_ws()?;
-            let n = self.dec_u64_no_leading()?;
-            self.skip_ws()?;
-            self.expect(")")?;
-            let simple =
-                u8::try_from(n).map_err(|_| self.semantic("simple value must fit in u8"))?;
-            if (24..=31).contains(&simple) {
-                return Err(self.semantic("simple values 24 through 31 are reserved"));
+            Some(b'N') if self.keyword("NaN") => {
+                let spec = self.parse_spec();
+                return self.emit_atom(out, Atom::Float(f64::NAN), spec);
             }
-            return Ok(Encoder::from(out).simple(simple)?);
+            Some(b's') if self.eat("simple(") => {
+                self.skip_ws()?;
+                let n = self.dec_u64_no_leading()?;
+                self.skip_ws()?;
+                self.expect_byte(b')')?;
+                let simple =
+                    u8::try_from(n).map_err(|_| self.semantic("simple value must fit in u8"))?;
+                if (24..=31).contains(&simple) {
+                    return Err(self.semantic("simple values 24 through 31 are reserved"));
+                }
+                return Ok(Encoder::from(out).simple(simple)?);
+            }
+            _ => {}
         }
 
         let prefix = self.app_prefix()?;
+        if matches!(prefix, "h" | "b64") && matches!(self.peek_byte(), Some(b'\'' | b'`')) {
+            let argument_offset = self.pos;
+            let content = if self.peek_byte() == Some(b'\'') {
+                self.quoted_string_cow(b'\'')?
+            } else {
+                Cow::Borrowed(self.raw_string_str()?)
+            };
+            let spec = self.parse_spec();
+            let guess = if prefix == "h" {
+                content.len() / 2
+            } else {
+                content.len() * 3 / 4
+            };
+            let reserved = if spec == Indicator::Indefinite {
+                0
+            } else if guess <= 23 {
+                1
+            } else if guess <= u8::MAX as usize {
+                2
+            } else if guess <= u16::MAX as usize {
+                3
+            } else {
+                5
+            };
+            let header_pos = out.len();
+            out.resize(header_pos + reserved, 0);
+            let body_start = out.len();
+            if prefix == "h" {
+                hex_content_into(&content, out, argument_offset)?;
+            } else {
+                base64_content_into(&content, out, argument_offset)?;
+            }
+            let body_len = out.len() - body_start;
+            if spec == Indicator::Indefinite {
+                if body_len != 0 {
+                    return Err(self.semantic("only empty byte strings can use the `_` indicator"));
+                }
+                out.extend_from_slice(&[0x5f, 0xff]);
+                return Ok(());
+            }
+            return self.patch_header(out, header_pos, reserved, 2, body_len as u64, spec);
+        }
+
         let atom = self.prefixed(prefix, depth)?;
         let spec = self.parse_spec();
         self.emit_atom(out, atom, spec)
@@ -418,10 +548,33 @@ impl<'a> Parser<'a> {
 
     fn prefixed(&mut self, prefix: &str, depth: usize) -> Result<Atom, Error> {
         let argument_offset = self.pos;
-        let args = match self.peek() {
-            Some('<') => self.sequence_args(depth)?,
-            Some('\'') => alloc::vec![Arg::Text(self.quoted_string('\'')?)],
-            Some('`') => alloc::vec![Arg::Text(self.raw_string()?)],
+        if matches!(prefix, "h" | "b64") {
+            match self.peek_byte() {
+                Some(b'\'') => {
+                    let content = self.quoted_string_cow(b'\'')?;
+                    let result = if prefix == "h" {
+                        hex_content(&content, argument_offset)
+                    } else {
+                        base64_content(&content, argument_offset)
+                    };
+                    return result.map(Atom::Bytes);
+                }
+                Some(b'`') => {
+                    let content = self.raw_string_str()?;
+                    let result = if prefix == "h" {
+                        hex_content(content, argument_offset)
+                    } else {
+                        base64_content(content, argument_offset)
+                    };
+                    return result.map(Atom::Bytes);
+                }
+                _ => {}
+            }
+        }
+        let args = match self.peek_byte() {
+            Some(b'<') => self.sequence_args(depth)?,
+            Some(b'\'') => alloc::vec![Arg::Text(self.quoted_string_cow(b'\'')?.into_owned())],
+            Some(b'`') => alloc::vec![Arg::Text(self.raw_string_str()?.to_string())],
             _ => return Err(self.syntax()),
         };
         self.apply_app_sequence(prefix, args).map_err(|error| {
@@ -442,11 +595,7 @@ impl<'a> Parser<'a> {
             return false;
         }
         let end = self.pos + word.len();
-        if self.input[end..]
-            .chars()
-            .next()
-            .is_some_and(is_app_char_any)
-        {
+        if self.bytes().get(end).copied().is_some_and(is_app_byte_any) {
             return false;
         }
         self.pos = end;
@@ -455,40 +604,96 @@ impl<'a> Parser<'a> {
 
     fn app_prefix(&mut self) -> Result<&'a str, Error> {
         let start = self.pos;
-        let Some(first) = self.bump() else {
+        let bytes = self.bytes();
+        let Some(&first) = bytes.get(self.pos) else {
             return Err(self.syntax());
         };
         let uppercase = first.is_ascii_uppercase();
         if !(first.is_ascii_lowercase() || uppercase) {
             return Err(self.syntax());
         }
+        self.pos += 1;
 
-        while self.peek().is_some_and(|ch| {
-            ch.is_ascii_digit() || ch == '-' || {
-                if uppercase {
-                    ch.is_ascii_uppercase()
+        while let Some(&b) = bytes.get(self.pos) {
+            let valid = b.is_ascii_digit()
+                || b == b'-'
+                || if uppercase {
+                    b.is_ascii_uppercase()
                 } else {
-                    ch.is_ascii_lowercase()
-                }
+                    b.is_ascii_lowercase()
+                };
+            if valid {
+                self.pos += 1;
+            } else {
+                break;
             }
-        }) {
-            self.bump();
         }
 
         Ok(&self.input[start..self.pos])
     }
 
     fn number_or_tag(&mut self, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
-        if self.keyword("-Infinity") {
+        let bytes = self.bytes();
+        let negative = bytes.get(self.pos) == Some(&b'-');
+        if negative && bytes.get(self.pos + 1) == Some(&b'I') && self.keyword("-Infinity") {
             let spec = self.parse_spec();
             return self.emit_atom(out, Atom::Float(f64::NEG_INFINITY), spec);
+        }
+
+        // Fast path for plain decimal integers without indicators or tags.
+        let mut p = self.pos + usize::from(negative);
+        if let Some(&first) = bytes.get(p) {
+            let valid_start = (b'1'..=b'9').contains(&first)
+                || (first == b'0'
+                    && !matches!(
+                        bytes.get(p + 1),
+                        Some(b'0'..=b'9' | b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+                    ));
+            if valid_start {
+                let mut val = u64::from(first - b'0');
+                p += 1;
+                let mut overflow = false;
+                while let Some(&b) = bytes.get(p) {
+                    if b.is_ascii_digit() {
+                        if let Some(next) = val
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add(u64::from(b - b'0')))
+                        {
+                            val = next;
+                        } else {
+                            overflow = true;
+                            break;
+                        }
+                        p += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !overflow && !matches!(bytes.get(p), Some(b'.' | b'e' | b'E' | b'(' | b'_')) {
+                    self.pos = p;
+                    let (major, arg) = if negative && val != 0 {
+                        (1u8, val - 1)
+                    } else {
+                        (0u8, val)
+                    };
+                    if arg <= 23 {
+                        out.push((major << 5) | arg as u8);
+                    } else {
+                        let mut buf = [0u8; 9];
+                        let len = encode_uint(&mut buf, major, arg, Indicator::None)
+                            .expect("preferred uint encoding is infallible");
+                        out.extend_from_slice(&buf[..len]);
+                    }
+                    return Ok(());
+                }
+            }
         }
 
         let start = self.pos;
         let lex = self.number_lexeme()?;
         let spec = self.parse_spec();
 
-        if self.starts_with("(") && is_tag_uint(lex) {
+        if self.peek_byte() == Some(b'(') && is_tag_uint(lex) {
             self.pos += 1;
             let tag_number = lex
                 .parse::<u64>()
@@ -497,7 +702,7 @@ impl<'a> Parser<'a> {
             self.skip_ws()?;
             self.item(out, depth)?;
             self.skip_ws()?;
-            self.expect(")")?;
+            self.expect_byte(b')')?;
             return Ok(());
         }
 
@@ -644,28 +849,59 @@ impl<'a> Parser<'a> {
         parse_integer(negative, digits, 10, offset)
     }
 
-    fn quoted_string(&mut self, quote: char) -> Result<String, Error> {
-        self.expect(if quote == '"' { "\"" } else { "'" })?;
-        let mut out = String::new();
-        loop {
-            let Some(ch) = self.bump() else {
-                return Err(self.syntax());
-            };
-            if ch == quote {
-                return Ok(out);
+    fn quoted_string_cow(&mut self, quote: u8) -> Result<Cow<'a, str>, Error> {
+        self.expect_byte(quote)?;
+        let start = self.pos;
+        let bytes = self.bytes();
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if b == quote {
+                let s = &self.input[start..self.pos];
+                self.pos += 1;
+                return Ok(Cow::Borrowed(s));
             }
-            if ch == '\\' {
-                self.escape(&mut out, quote)?;
-                continue;
+            if b == b'\\' {
+                let mut out = String::from(&self.input[start..self.pos]);
+                self.pos += 1;
+                self.escape(&mut out, quote as char)?;
+                return self.finish_quoted_string(out, quote).map(Cow::Owned);
             }
             // The `unescaped` grammar excludes the C0 controls other than
             // LF (source CR is removed before parsing) but allows DEL and
             // the C1 range.
-            if ch != '\n' && (ch as u32) < 0x20 {
+            if b < 0x20 && b != b'\n' {
+                self.pos += 1;
                 return Err(self.syntax());
             }
-            out.push(ch);
+            self.pos += 1;
         }
+        Err(self.syntax())
+    }
+
+    fn finish_quoted_string(&mut self, mut out: String, quote: u8) -> Result<String, Error> {
+        let bytes = self.bytes();
+        let mut seg_start = self.pos;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if b == quote {
+                out.push_str(&self.input[seg_start..self.pos]);
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                out.push_str(&self.input[seg_start..self.pos]);
+                self.pos += 1;
+                self.escape(&mut out, quote as char)?;
+                seg_start = self.pos;
+                continue;
+            }
+            if b < 0x20 && b != b'\n' {
+                self.pos += 1;
+                return Err(self.syntax());
+            }
+            self.pos += 1;
+        }
+        Err(self.syntax())
     }
 
     fn escape(&mut self, out: &mut String, quote: char) -> Result<(), Error> {
@@ -742,9 +978,9 @@ impl<'a> Parser<'a> {
         u32::from_str_radix(&self.input[start..self.pos], 16).map_err(|_| self.syntax())
     }
 
-    fn raw_string(&mut self) -> Result<String, Error> {
+    fn raw_string_str(&mut self) -> Result<&'a str, Error> {
         let start = self.pos;
-        while self.eat("`") {}
+        while self.eat_byte(b'`') {}
         let width = self.pos - start;
         if !(1..=8).contains(&width) {
             return Err(Error::Syntax(start));
@@ -757,15 +993,15 @@ impl<'a> Parser<'a> {
         let content_end = self.pos + end_rel;
         let mut content = &self.input[content_start..content_end];
         self.pos = content_end + width;
-        if self.starts_with("`") {
+        if self.peek_byte() == Some(b'`') {
             return Err(Error::Syntax(content_end));
         }
 
         // Source CR is removed before parsing, so LF is the only newline.
         if content.is_empty()
             || content
-                .chars()
-                .any(|ch| ch.is_ascii_control() && ch != '\n')
+                .bytes()
+                .any(|b| (b < 0x20 && b != b'\n') || b == 0x7f)
         {
             return Err(self.syntax());
         }
@@ -775,7 +1011,7 @@ impl<'a> Parser<'a> {
             content = &content[1..content.len() - 1];
         }
 
-        Ok(content.to_string())
+        Ok(content)
     }
 
     fn apply_app_sequence(&self, prefix: &str, args: Vec<Arg>) -> Result<Atom, Error> {
@@ -830,6 +1066,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn emit_bytes(&self, out: &mut Vec<u8>, bytes: &[u8], spec: Indicator) -> Result<(), Error> {
+        if spec == Indicator::Indefinite {
+            if !bytes.is_empty() {
+                return Err(self.semantic("only empty byte strings can use the `_` indicator"));
+            }
+            out.extend_from_slice(&[0x5f, 0xff]);
+            return Ok(());
+        }
+        write_definite_bytes(out, bytes, spec)
+    }
+
+    fn emit_text(&self, out: &mut Vec<u8>, text: &str, spec: Indicator) -> Result<(), Error> {
+        if spec == Indicator::Indefinite {
+            if !text.is_empty() {
+                return Err(self.semantic("only empty text strings can use the `_` indicator"));
+            }
+            out.extend_from_slice(&[0x7f, 0xff]);
+            return Ok(());
+        }
+        write_definite_text(out, text, spec)
+    }
+
     fn emit_atom(&self, out: &mut Vec<u8>, atom: Atom, spec: Indicator) -> Result<(), Error> {
         match atom {
             Atom::Integer { negative, argument } => {
@@ -845,30 +1103,8 @@ impl<'a> Parser<'a> {
                 write_definite_bytes(out, &argument, Indicator::None)
             }
             Atom::Float(x) => self.write_float(out, x, spec),
-            Atom::Bytes(x) => {
-                if spec == Indicator::Indefinite {
-                    if !x.is_empty() {
-                        return Err(
-                            self.semantic("only empty byte strings can use the `_` indicator")
-                        );
-                    }
-                    out.extend_from_slice(&[0x5f, 0xff]);
-                    return Ok(());
-                }
-                write_definite_bytes(out, &x, spec)
-            }
-            Atom::Text(x) => {
-                if spec == Indicator::Indefinite {
-                    if !x.is_empty() {
-                        return Err(
-                            self.semantic("only empty text strings can use the `_` indicator")
-                        );
-                    }
-                    out.extend_from_slice(&[0x7f, 0xff]);
-                    return Ok(());
-                }
-                write_definite_text(out, &x, spec)
-            }
+            Atom::Bytes(x) => self.emit_bytes(out, &x, spec),
+            Atom::Text(x) => self.emit_text(out, &x, spec),
             Atom::Raw(x) => {
                 out.extend_from_slice(&x);
                 Ok(())

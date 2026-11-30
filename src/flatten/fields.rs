@@ -41,17 +41,18 @@ pub fn serialize<S: ser::Serializer, const N: usize>(
                 "flattened fields must serialize as a map",
             ));
         };
+        let body_offset = decoder.offset();
         count += match (is_extension, length) {
             (false, Some(n)) => n,
-            _ => de::Deserializer::deserialize_map(
-                &mut crate::de::Deserializer::from_slice(group),
-                CountEntries {
-                    declared: is_extension.then_some((keys, names)),
-                },
+            _ => count_entries(
+                &mut decoder,
+                group,
+                length,
+                is_extension.then_some((keys, names)),
             )
             .map_err(ser::Error::custom)?,
         };
-        let body = start + decoder.offset()..end - usize::from(length.is_none());
+        let body = start + body_offset..end - usize::from(length.is_none());
         let len = body.len();
         bytes.copy_within(body, write);
         write += len;
@@ -71,32 +72,41 @@ pub fn serialize<S: ser::Serializer, const N: usize>(
     }
 }
 
-// Count extension entries and check their labels as they arrive. Their
-// encoded values are already in the output buffer.
-struct CountEntries {
+// Count extension entries directly on the encoded bytes and check their labels
+// against declared fields without spinning up a full serde deserializer.
+fn count_entries(
+    decoder: &mut Decoder<&[u8]>,
+    group: &[u8],
+    length: Option<usize>,
     declared: Option<(Keys, Names)>,
-}
-
-impl<'de> Visitor<'de> for CountEntries {
-    type Value = usize;
-    fn expecting(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        f.write_str("a flattened map")
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
-        let mut count = 0;
-        while let Some(key) = map.next_key::<RawSlice<'de>>()? {
-            if let Some((keys, names)) = self.declared {
-                if let Some(name) = field_name(key.0, keys, names).map_err(de::Error::custom)? {
-                    return Err(de::Error::custom(format_args!(
-                        "flattened key conflicts with declared field `{name}`"
-                    )));
-                }
-            }
-            map.next_value::<de::IgnoredAny>()?;
-            count += 1;
+) -> Result<usize, crate::de::Error> {
+    let mut count = 0usize;
+    let mut remaining = length;
+    loop {
+        if remaining == Some(0) {
+            break;
         }
-        Ok(count)
+        let key_start = decoder.offset();
+        if remaining.is_none() && group.get(key_start) == Some(&0xff) {
+            let _ = decoder.pull_slice()?;
+            break;
+        }
+        crate::de::skip_slice_item(decoder)?;
+        if let Some((keys, names)) = declared {
+            if let Some(name) = field_name(&group[key_start..decoder.offset()], keys, names, &[])? {
+                return Err(crate::de::Error::semantic(
+                    None,
+                    alloc::format!("flattened key conflicts with declared field `{name}`"),
+                ));
+            }
+        }
+        crate::de::skip_slice_item(decoder)?;
+        count += 1;
+        if let Some(n) = &mut remaining {
+            *n -= 1;
+        }
     }
+    Ok(count)
 }
 
 // Return an existing static serde field name or alias, without allocating
@@ -105,12 +115,19 @@ fn field_name(
     bytes: &[u8],
     keys: Keys,
     names: Names,
+    aliases: Names,
 ) -> Result<Option<&'static str>, crate::de::Error> {
     let registered = |n| {
         keys.iter()
             .find_map(|&(name, key)| (n == key).then_some(name))
     };
-    let named = |bytes: &[u8]| names.iter().copied().find(|name| name.as_bytes() == bytes);
+    let named = |bytes: &[u8]| {
+        names
+            .iter()
+            .chain(aliases)
+            .copied()
+            .find(|name| name.as_bytes() == bytes)
+    };
     // These are complete, validated items. Short labels need no second decoder.
     match bytes[0] {
         n @ 0..=23 => return Ok(registered(i128::from(n))),
@@ -134,7 +151,7 @@ fn field_name(
         Header::Text(Some(n)) | Header::Bytes(Some(n)) => decoder.borrow_body(n)?,
         Header::Text(None) => {
             let text = crate::from_slice::<alloc::string::String>(bytes)?;
-            return Ok(names.iter().copied().find(|name| *name == text));
+            return Ok(named(text.as_bytes()));
         }
         Header::Bytes(None) => {
             decoder.bytes_body(None, &mut chunks)?;
@@ -184,12 +201,24 @@ pub fn deserializer<'de, D: de::Deserializer<'de>>(
     extensions: Names,
     deny_unknown: bool,
 ) -> impl de::Deserializer<'de, Error = D::Error> {
+    deserializer_with_aliases(parent, keys, extensions, &[], deny_unknown)
+}
+
+#[doc(hidden)]
+pub fn deserializer_with_aliases<'de, D: de::Deserializer<'de>>(
+    parent: D,
+    keys: Keys,
+    extensions: Names,
+    aliases: Names,
+    deny_unknown: bool,
+) -> impl de::Deserializer<'de, Error = D::Error> {
     Fields {
         inner: parent,
         schema: Schema {
             keys,
             extensions,
             declared: &[],
+            aliases,
             deny_unknown,
         },
     }
@@ -199,6 +228,7 @@ struct Schema {
     keys: Keys,
     extensions: Names,
     declared: Names,
+    aliases: Names,
     deny_unknown: bool,
 }
 struct Fields<T> {
@@ -245,7 +275,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Fields<V> {
             entries: Vec::new(),
         };
         let value = self.inner.visit_map(&mut access)?;
-        if self.schema.deny_unknown && access.entries.iter().any(|entry| !entry.claimed) {
+        if self.schema.deny_unknown && access.entries.iter().any(|entry| !entry.consumed) {
             return Err(de::Error::custom("unknown field in flattened map"));
         }
         Ok(value)
@@ -256,6 +286,7 @@ struct Pair<'de> {
     key: Item<'de>,
     value: Item<'de>,
     claimed: bool,
+    consumed: bool,
 }
 struct FieldsAccess<'a, 'de, A> {
     parent: Option<A>,
@@ -271,8 +302,13 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for FieldsAccess<'_, 'de, A> {
     ) -> Result<Option<K::Value>, A::Error> {
         if let Some(parent) = &mut self.parent {
             while let Some(key) = parent.next_key::<Item<'de>>()? {
-                let name = field_name(&key.0, self.schema.keys, self.schema.declared)
-                    .map_err(de::Error::custom)?;
+                let name = field_name(
+                    &key.0,
+                    self.schema.keys,
+                    self.schema.declared,
+                    self.schema.aliases,
+                )
+                .map_err(de::Error::custom)?;
                 if let Some(name) = name.filter(|name| !self.schema.extensions.contains(name)) {
                     return seed.deserialize(name.into_deserializer()).map(Some);
                 }
@@ -280,6 +316,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for FieldsAccess<'_, 'de, A> {
                     key,
                     value: parent.next_value()?,
                     claimed: false,
+                    consumed: false,
                 });
             }
             self.parent = None;
@@ -333,7 +370,7 @@ impl<'de> de::Deserializer<'de> for Extensions<'_, 'de> {
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         for entry in self.0 {
-            if !entry.claimed && field_name(&entry.key.0, &[], names)?.is_some() {
+            if !entry.claimed && field_name(&entry.key.0, &[], names, &[])?.is_some() {
                 let map = ExtensionMap {
                     iter: core::slice::from_mut(entry).iter_mut(),
                     fields: Some(names),
@@ -389,11 +426,12 @@ impl<'de> MapAccess<'de> for ExtensionMap<'_, 'de> {
                 continue;
             }
             if let Some(names) = self.fields {
-                if field_name(&entry.key.0, &[], names)?.is_none() {
+                if field_name(&entry.key.0, &[], names, &[])?.is_none() {
                     continue;
                 }
                 entry.claimed = true;
             }
+            entry.consumed = true;
             self.value = Some(&entry.value);
             return entry.key.read(seed).map(Some);
         }

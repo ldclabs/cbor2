@@ -97,6 +97,71 @@ impl<T: AsyncWrite + Send + ?Sized> AsyncWrite for &mut T {
     }
 }
 
+#[cfg(any(feature = "futures", feature = "tokio"))]
+macro_rules! runtime_helpers {
+    ($label:literal, $read_trait:path, $write_trait:path) => {
+        #[doc = concat!("Reads one complete, well-formed CBOR item from a ", $label, " reader.")]
+        pub async fn read_item<R>(reader: &mut R) -> Result<alloc::vec::Vec<u8>, Error>
+        where
+            R: $read_trait + Unpin + Send + ?Sized,
+        {
+            let mut reader = Reader(reader);
+            super::read_item(&mut reader).await
+        }
+
+        #[doc = concat!("Reads one complete, well-formed CBOR item from a ", $label, " reader, rejecting items larger than `max_len` bytes.")]
+        pub async fn read_item_with_limit<R>(
+            reader: &mut R,
+            max_len: usize,
+        ) -> Result<alloc::vec::Vec<u8>, Error>
+        where
+            R: $read_trait + Unpin + Send + ?Sized,
+        {
+            let mut reader = Reader(reader);
+            super::read_item_with_limit(&mut reader, max_len).await
+        }
+
+        #[doc = concat!("Reads one complete CBOR item from a ", $label, " reader and deserializes it.")]
+        pub async fn read_value<T, R>(reader: &mut R) -> Result<T, Error>
+        where
+            T: de::DeserializeOwned,
+            R: $read_trait + Unpin + Send + ?Sized,
+        {
+            let mut reader = Reader(reader);
+            super::read_value(&mut reader).await
+        }
+
+        #[doc = concat!("Reads one complete bounded CBOR item from a ", $label, " reader and deserializes it.")]
+        pub async fn read_value_with_limit<T, R>(reader: &mut R, max_len: usize) -> Result<T, Error>
+        where
+            T: de::DeserializeOwned,
+            R: $read_trait + Unpin + Send + ?Sized,
+        {
+            let mut reader = Reader(reader);
+            super::read_value_with_limit(&mut reader, max_len).await
+        }
+
+        #[doc = concat!("Writes one already-encoded CBOR item to a ", $label, " writer.")]
+        pub async fn write_item<W>(writer: &mut W, item: &[u8]) -> Result<(), Error>
+        where
+            W: $write_trait + Unpin + Send + ?Sized,
+        {
+            let mut writer = Writer(writer);
+            super::write_item(&mut writer, item).await
+        }
+
+        #[doc = concat!("Serializes a value to one CBOR item and writes it to a ", $label, " writer.")]
+        pub async fn write_value<T, W>(writer: &mut W, value: &T) -> Result<(), crate::ser::Error>
+        where
+            T: ?Sized + ser::Serialize,
+            W: $write_trait + Unpin + Send + ?Sized,
+        {
+            let mut writer = Writer(writer);
+            super::write_value(&mut writer, value).await
+        }
+    };
+}
+
 /// Adapters for [`futures_io::AsyncRead`] and [`futures_io::AsyncWrite`].
 ///
 /// Enabled with the `futures` feature. The read helpers are not
@@ -155,67 +220,7 @@ pub mod futures {
         }
     }
 
-    /// Reads one complete, well-formed CBOR item from a futures reader.
-    pub async fn read_item<R>(reader: &mut R) -> Result<alloc::vec::Vec<u8>, Error>
-    where
-        R: futures_io::AsyncRead + Unpin + Send + ?Sized,
-    {
-        let mut reader = Reader(reader);
-        super::read_item(&mut reader).await
-    }
-
-    /// Reads one complete, well-formed CBOR item from a futures reader,
-    /// rejecting items larger than `max_len` bytes.
-    pub async fn read_item_with_limit<R>(
-        reader: &mut R,
-        max_len: usize,
-    ) -> Result<alloc::vec::Vec<u8>, Error>
-    where
-        R: futures_io::AsyncRead + Unpin + Send + ?Sized,
-    {
-        let mut reader = Reader(reader);
-        super::read_item_with_limit(&mut reader, max_len).await
-    }
-
-    /// Reads one complete CBOR item from a futures reader and deserializes it.
-    pub async fn read_value<T, R>(reader: &mut R) -> Result<T, Error>
-    where
-        T: de::DeserializeOwned,
-        R: futures_io::AsyncRead + Unpin + Send + ?Sized,
-    {
-        let mut reader = Reader(reader);
-        super::read_value(&mut reader).await
-    }
-
-    /// Reads one complete bounded CBOR item from a futures reader and
-    /// deserializes it.
-    pub async fn read_value_with_limit<T, R>(reader: &mut R, max_len: usize) -> Result<T, Error>
-    where
-        T: de::DeserializeOwned,
-        R: futures_io::AsyncRead + Unpin + Send + ?Sized,
-    {
-        let mut reader = Reader(reader);
-        super::read_value_with_limit(&mut reader, max_len).await
-    }
-
-    /// Writes one already-encoded CBOR item to a futures writer.
-    pub async fn write_item<W>(writer: &mut W, item: &[u8]) -> Result<(), Error>
-    where
-        W: futures_io::AsyncWrite + Unpin + Send + ?Sized,
-    {
-        let mut writer = Writer(writer);
-        super::write_item(&mut writer, item).await
-    }
-
-    /// Serializes a value to one CBOR item and writes it to a futures writer.
-    pub async fn write_value<T, W>(writer: &mut W, value: &T) -> Result<(), crate::ser::Error>
-    where
-        T: ?Sized + ser::Serialize,
-        W: futures_io::AsyncWrite + Unpin + Send + ?Sized,
-    {
-        let mut writer = Writer(writer);
-        super::write_value(&mut writer, value).await
-    }
+    runtime_helpers!("futures", futures_io::AsyncRead, futures_io::AsyncWrite);
 }
 
 /// Adapters for `tokio::io::AsyncRead` and `tokio::io::AsyncWrite`.
@@ -261,67 +266,7 @@ pub mod tokio {
         }
     }
 
-    /// Reads one complete, well-formed CBOR item from a Tokio reader.
-    pub async fn read_item<R>(reader: &mut R) -> Result<alloc::vec::Vec<u8>, Error>
-    where
-        R: ::tokio::io::AsyncRead + Unpin + Send + ?Sized,
-    {
-        let mut reader = Reader(reader);
-        super::read_item(&mut reader).await
-    }
-
-    /// Reads one complete, well-formed CBOR item from a Tokio reader,
-    /// rejecting items larger than `max_len` bytes.
-    pub async fn read_item_with_limit<R>(
-        reader: &mut R,
-        max_len: usize,
-    ) -> Result<alloc::vec::Vec<u8>, Error>
-    where
-        R: ::tokio::io::AsyncRead + Unpin + Send + ?Sized,
-    {
-        let mut reader = Reader(reader);
-        super::read_item_with_limit(&mut reader, max_len).await
-    }
-
-    /// Reads one complete CBOR item from a Tokio reader and deserializes it.
-    pub async fn read_value<T, R>(reader: &mut R) -> Result<T, Error>
-    where
-        T: de::DeserializeOwned,
-        R: ::tokio::io::AsyncRead + Unpin + Send + ?Sized,
-    {
-        let mut reader = Reader(reader);
-        super::read_value(&mut reader).await
-    }
-
-    /// Reads one complete bounded CBOR item from a Tokio reader and
-    /// deserializes it.
-    pub async fn read_value_with_limit<T, R>(reader: &mut R, max_len: usize) -> Result<T, Error>
-    where
-        T: de::DeserializeOwned,
-        R: ::tokio::io::AsyncRead + Unpin + Send + ?Sized,
-    {
-        let mut reader = Reader(reader);
-        super::read_value_with_limit(&mut reader, max_len).await
-    }
-
-    /// Writes one already-encoded CBOR item to a Tokio writer.
-    pub async fn write_item<W>(writer: &mut W, item: &[u8]) -> Result<(), Error>
-    where
-        W: ::tokio::io::AsyncWrite + Unpin + Send + ?Sized,
-    {
-        let mut writer = Writer(writer);
-        super::write_item(&mut writer, item).await
-    }
-
-    /// Serializes a value to one CBOR item and writes it to a Tokio writer.
-    pub async fn write_value<T, W>(writer: &mut W, value: &T) -> Result<(), crate::ser::Error>
-    where
-        T: ?Sized + ser::Serialize,
-        W: ::tokio::io::AsyncWrite + Unpin + Send + ?Sized,
-    {
-        let mut writer = Writer(writer);
-        super::write_value(&mut writer, value).await
-    }
+    runtime_helpers!("Tokio", ::tokio::io::AsyncRead, ::tokio::io::AsyncWrite);
 }
 
 /// Reads one complete, well-formed CBOR item from an async reader.
@@ -457,7 +402,7 @@ async fn pull_header<R: AsyncRead + ?Sized>(
                 .fold(0u64, |value, byte| (value << 8) | u64::from(*byte)),
         ),
     };
-    let header = crate::core::decode_header(&raw, arg, start)?;
+    let header = crate::core::decode_header(raw[0], arg, start)?;
 
     Ok((header, start))
 }

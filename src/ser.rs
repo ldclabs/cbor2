@@ -219,6 +219,28 @@ macro_rules! reject_serializer {
     };
 }
 
+macro_rules! define_protocol_error {
+    ($name:ident, $msg:literal) => {
+        #[derive(Debug)]
+        pub(crate) struct $name;
+
+        impl core::fmt::Display for $name {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str($msg)
+            }
+        }
+
+        impl serde::ser::StdError for $name {}
+
+        impl serde::ser::Error for $name {
+            fn custom<U: core::fmt::Display>(_msg: U) -> Self {
+                $name
+            }
+        }
+    };
+}
+
+pub(crate) use define_protocol_error;
 pub(crate) use reject_serializer;
 
 /// The marker prefix that carries a struct's CBOR protocol details.
@@ -265,8 +287,11 @@ pub(crate) struct StructMarker<'a> {
 // Splits a marked container name into its tag number and its field key
 // table. Returns `None` — no special handling — unless the marker frame
 // and the tag segment are well-formed.
-#[inline]
+#[inline(always)]
 pub(crate) fn parse_struct_marker(name: &str) -> Option<StructMarker<'_>> {
+    if name.as_bytes().first() != Some(&b'@') {
+        return None;
+    }
     let rest = name.strip_prefix(STRUCT_MARKER)?;
     let (tag, rest) = rest.split_once("@@")?;
     let (keys, original) = rest.split_once("@@")?;
@@ -287,19 +312,49 @@ pub(crate) fn parse_struct_marker(name: &str) -> Option<StructMarker<'_>> {
 // Search for the field name directly instead of splitting every preceding
 // entry at both delimiters. Boundary checks preserve first-valid-entry
 // semantics even for hand-written markers with duplicate or invalid entries.
+#[cfg(test)]
 #[inline]
 pub(crate) fn key_for_field(keys: &str, field: &str) -> Option<i128> {
+    key_for_field_from(keys, "", field).0
+}
+
+#[inline(never)]
+fn key_for_field_from<'a>(keys: &'a str, cursor: &'a str, field: &str) -> (Option<i128>, &'a str) {
     if keys.is_empty() || field.contains([';', '=']) {
-        return None;
+        return (None, cursor);
     }
-    keys.match_indices(field).find_map(|(start, _)| {
+    for (start, _) in keys.match_indices(field) {
         if start != 0 && keys.as_bytes()[start - 1] != b';' {
-            return None;
+            continue;
         }
-        let rest = keys[start + field.len()..].strip_prefix('=')?;
-        let decimal = rest.split_once(';').map_or(rest, |(key, _)| key);
-        canonical_int(decimal)
-    })
+        let Some(rest) = keys[start + field.len()..].strip_prefix('=') else {
+            continue;
+        };
+        let (decimal, next) = rest.split_once(';').unwrap_or((rest, ""));
+        if let Some(value) = canonical_int(decimal) {
+            return (Some(value), next);
+        }
+    }
+    (None, cursor)
+}
+
+// O(1) fast path when struct fields are serialized in declaration order,
+// falling back to a full marker scan for skipped or reordered fields.
+// Returns the updated cursor by value so `CollectionSerializer` never has
+// its address taken and LLVM can scalar-replace every field into registers.
+#[inline]
+pub(crate) fn key_for_field_cursor<'a>(
+    keys: &'a str,
+    cursor: &'a str,
+    field: &str,
+) -> (Option<i128>, &'a str) {
+    if let Some(rest) = cursor.strip_prefix(field).and_then(|r| r.strip_prefix('=')) {
+        let (decimal, next) = rest.split_once(';').unwrap_or((rest, ""));
+        if let Some(value) = canonical_int(decimal) {
+            return (Some(value), next);
+        }
+    }
+    key_for_field_from(keys, cursor, field)
 }
 
 // The struct field name for an integer map key, if the key table maps it.
@@ -308,19 +363,67 @@ pub(crate) fn key_for_field(keys: &str, field: &str) -> Option<i128> {
 // Only canonical decimals are valid entries, and a key has exactly one
 // canonical spelling, so rendering the key once and comparing text matches
 // the same entries as parsing every entry would.
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", test))]
 pub(crate) fn field_for_key(keys: &str, key: i128) -> Option<&str> {
+    let mut cursor = keys;
+    field_for_key_cursor(keys, &mut cursor, key)
+}
+
+// Cursor-accelerated key lookup: checks the next declaration-order entry
+// first, then falls back to scanning the table from the start.
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn field_for_key_cursor<'a>(
+    keys: &'a str,
+    cursor: &mut &'a str,
+    key: i128,
+) -> Option<&'a str> {
     let mut buffer = [0u8; 40];
-    let decimal = decimal(key, &mut buffer);
-    keys.split(';').find_map(|entry| {
-        let (name, k) = entry.split_once('=')?;
-        (k.as_bytes() == decimal).then_some(name)
-    })
+    let target = decimal(key, &mut buffer);
+    if !cursor.is_empty() {
+        let (entry, next) = cursor.split_once(';').unwrap_or((*cursor, ""));
+        if let Some((name, k)) = entry.split_once('=') {
+            if k.as_bytes() == target {
+                *cursor = next;
+                return Some(name);
+            }
+        }
+    }
+    let mut rest = keys;
+    while !rest.is_empty() {
+        let (entry, next) = rest.split_once(';').unwrap_or((rest, ""));
+        if let Some((name, k)) = entry.split_once('=') {
+            if k.as_bytes() == target {
+                *cursor = next;
+                return Some(name);
+            }
+        }
+        rest = next;
+    }
+    None
+}
+
+// Formats the unknown-integer-key placeholder on the stack without allocating.
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn format_int_key(key: i128, buf: &mut [u8; 32]) -> &str {
+    let prefix = crate::de::INT_KEY_PLACEHOLDER.as_bytes();
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let mut tmp = [0u8; 40];
+    let dec = decimal(key, &mut tmp);
+    let end = prefix.len() + dec.len();
+    buf[prefix.len()..end].copy_from_slice(dec);
+    core::str::from_utf8(&buf[..end]).expect("ASCII placeholder and digits")
 }
 
 // Writes the canonical decimal form of `value` to the end of `buffer`.
 #[cfg(feature = "alloc")]
+#[inline]
 fn decimal(value: i128, buffer: &mut [u8; 40]) -> &[u8] {
+    if (0..=9).contains(&value) {
+        buffer[39] = b'0' + value as u8;
+        return &buffer[39..];
+    }
     let mut start = buffer.len();
     let mut wide = value.unsigned_abs();
     // Only -2^64 exceeds u64 among CBOR integers; keep the digits in u64.
@@ -347,24 +450,45 @@ fn decimal(value: i128, buffer: &mut [u8; 40]) -> &[u8] {
 
 // Parses a canonical decimal in the CBOR integer range: no leading
 // zeros, no "-0", no sign prefix other than `-`.
+#[inline]
 fn canonical_int(decimal: &str) -> Option<i128> {
     let bytes = decimal.as_bytes();
-    let digits = match bytes.first()? {
-        b'-' => &bytes[1..],
-        b'0'..=b'9' => bytes,
+    let (&first, rest) = bytes.split_first()?;
+    let (negative, digits) = match first {
+        b'-' => (true, rest),
+        b'0'..=b'9' => (false, bytes),
         _ => return None,
     };
 
-    match digits {
-        [] => return None,
-        [b'0'] if bytes[0] == b'-' => return None,
-        [b'0', _, ..] => return None,
-        _ => {}
+    let (&d0, tail) = digits.split_first()?;
+    if d0 == b'0' && (negative || !tail.is_empty()) {
+        return None;
     }
 
-    let value = decimal.parse::<i128>().ok()?;
-    let in_range = value <= u64::MAX as i128 && value >= -(u64::MAX as i128) - 1;
-    in_range.then_some(value)
+    let mut acc = 0u64;
+    for &b in digits {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = match acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u64::from(d)))
+        {
+            Some(v) => v,
+            None => {
+                // Only -2^64 exceeds u64 among CBOR integers.
+                return (negative && digits == b"18446744073709551616")
+                    .then_some(-(u64::MAX as i128) - 1);
+            }
+        };
+    }
+
+    Some(if negative {
+        -i128::from(acc)
+    } else {
+        i128::from(acc)
+    })
 }
 
 // Parses a canonical decimal CBOR tag number.
@@ -399,18 +523,22 @@ impl<W: Write> From<Encoder<W>> for Serializer<W> {
 }
 
 impl<W: Write> Serializer<W> {
-    // Writes a struct field key: an integer for fields named in the
-    // container's key table (COSE-style), text otherwise.
-    fn push_field_key(&mut self, keys: &str, key: &'static str) -> Result<(), Error> {
-        if keys.is_empty() {
-            return Ok(self.0.text(key)?);
+    // Writes a struct field key for a marked struct: an integer for fields
+    // named in the container's key table (COSE-style), text otherwise.
+    #[inline]
+    fn push_mapped_field_key(
+        &mut self,
+        keys: &'static str,
+        cursor: &'static str,
+        key: &'static str,
+    ) -> Result<&'static str, Error> {
+        let (mapped, next) = key_for_field_cursor(keys, cursor, key);
+        match mapped {
+            Some(n) if n >= 0 => self.0.positive(n as u64)?,
+            Some(n) => self.0.negative(n as u64 ^ !0)?,
+            None => self.0.text(key)?,
         }
-
-        match key_for_field(keys, key) {
-            Some(n) if n >= 0 => Ok(self.0.positive(n as u64)?),
-            Some(n) => Ok(self.0.negative(n as u64 ^ !0)?),
-            None => Ok(self.0.text(key)?),
-        }
+        Ok(next)
     }
 }
 
@@ -436,17 +564,32 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
 
     #[inline]
     fn serialize_i8(self, v: i8) -> Result<(), Error> {
-        self.serialize_i64(v.into())
+        if v >= 0 {
+            self.0.push_u8(0, v as u8)?;
+        } else {
+            self.0.push_u8(1, (v ^ !0) as u8)?;
+        }
+        Ok(())
     }
 
     #[inline]
     fn serialize_i16(self, v: i16) -> Result<(), Error> {
-        self.serialize_i64(v.into())
+        if v >= 0 {
+            self.0.push_u16(0, v as u16)?;
+        } else {
+            self.0.push_u16(1, (v ^ !0) as u16)?;
+        }
+        Ok(())
     }
 
     #[inline]
     fn serialize_i32(self, v: i32) -> Result<(), Error> {
-        self.serialize_i64(v.into())
+        if v >= 0 {
+            self.0.push_u32(0, v as u32)?;
+        } else {
+            self.0.push_u32(1, (v ^ !0) as u32)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -482,17 +625,17 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
 
     #[inline]
     fn serialize_u8(self, v: u8) -> Result<(), Error> {
-        self.serialize_u64(v.into())
+        Ok(self.0.push_u8(0, v)?)
     }
 
     #[inline]
     fn serialize_u16(self, v: u16) -> Result<(), Error> {
-        self.serialize_u64(v.into())
+        Ok(self.0.push_u16(0, v)?)
     }
 
     #[inline]
     fn serialize_u32(self, v: u32) -> Result<(), Error> {
-        self.serialize_u64(v.into())
+        Ok(self.0.push_u32(0, v)?)
     }
 
     #[inline]
@@ -632,6 +775,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             tag: false,
             shape: StructShape::Map,
             keys: "",
+            key_cursor: "",
         })
     }
 
@@ -667,6 +811,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
                 tag: true,
                 shape: StructShape::Map,
                 keys: "",
+                key_cursor: "",
             });
         }
 
@@ -679,6 +824,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             tag: false,
             shape: StructShape::Map,
             keys: "",
+            key_cursor: "",
         })
     }
 
@@ -691,6 +837,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             tag: false,
             shape: StructShape::Map,
             keys: "",
+            key_cursor: "",
         })
     }
 
@@ -721,6 +868,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             tag: false,
             shape,
             keys,
+            key_cursor: keys,
         })
     }
 
@@ -748,6 +896,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             tag: false,
             shape,
             keys,
+            key_cursor: keys,
         })
     }
 
@@ -855,6 +1004,8 @@ pub struct CollectionSerializer<'a, W> {
     // The `<field>=<key>` table of a marked struct (see [`STRUCT_MARKER`]);
     // empty for everything else.
     keys: &'static str,
+    // Cursor into `keys` for O(1) declaration-order field lookup.
+    key_cursor: &'static str,
 }
 
 impl<W: Write> CollectionSerializer<'_, W> {
@@ -961,14 +1112,20 @@ impl<W: Write> ser::SerializeStruct for CollectionSerializer<'_, W> {
     type Ok = ();
     type Error = Error;
 
-    #[inline]
+    #[inline(always)]
     fn serialize_field<U: ?Sized + ser::Serialize>(
         &mut self,
         key: &'static str,
         value: &U,
     ) -> Result<(), Error> {
         if self.shape == StructShape::Map {
-            self.encoder.push_field_key(self.keys, key)?;
+            if self.keys.is_empty() {
+                self.encoder.0.text(key)?;
+            } else {
+                self.key_cursor =
+                    self.encoder
+                        .push_mapped_field_key(self.keys, self.key_cursor, key)?;
+            }
         }
         value.serialize(&mut *self.encoder)
     }
@@ -983,14 +1140,20 @@ impl<W: Write> ser::SerializeStructVariant for CollectionSerializer<'_, W> {
     type Ok = ();
     type Error = Error;
 
-    #[inline]
+    #[inline(always)]
     fn serialize_field<U: ?Sized + ser::Serialize>(
         &mut self,
         key: &'static str,
         value: &U,
     ) -> Result<(), Error> {
         if self.shape == StructShape::Map {
-            self.encoder.push_field_key(self.keys, key)?;
+            if self.keys.is_empty() {
+                self.encoder.0.text(key)?;
+            } else {
+                self.key_cursor =
+                    self.encoder
+                        .push_mapped_field_key(self.keys, self.key_cursor, key)?;
+            }
         }
         value.serialize(&mut *self.encoder)
     }
@@ -1017,7 +1180,7 @@ pub fn to_writer<T: ?Sized + ser::Serialize, W: Write>(value: &T, writer: W) -> 
 }
 
 #[cfg(feature = "alloc")]
-struct VecWriter<'a>(&'a mut Vec<u8>);
+pub(crate) struct VecWriter<'a>(pub(crate) &'a mut Vec<u8>);
 
 #[cfg(feature = "alloc")]
 impl Write for VecWriter<'_> {
@@ -1059,6 +1222,16 @@ impl Write for SliceWriter<'_> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn write_byte(&mut self, byte: u8) -> Result<(), crate::io::Error> {
+        let Some(slot) = self.buffer.get_mut(self.written) else {
+            return Err(crate::io::Error::from(crate::io::ErrorKind::WriteZero));
+        };
+        *slot = byte;
+        self.written += 1;
+        Ok(())
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<(), crate::io::Error> {
         Ok(())
@@ -1070,6 +1243,11 @@ impl Write for &mut SliceWriter<'_> {
     #[inline]
     fn write_all(&mut self, data: &[u8]) -> Result<(), crate::io::Error> {
         (**self).write_all(data)
+    }
+
+    #[inline(always)]
+    fn write_byte(&mut self, byte: u8) -> Result<(), crate::io::Error> {
+        (**self).write_byte(byte)
     }
 
     #[inline]
@@ -1161,6 +1339,12 @@ impl Write for ByteCounter {
     }
 
     #[inline]
+    fn write_byte(&mut self, _byte: u8) -> Result<(), crate::io::Error> {
+        self.0 += 1;
+        Ok(())
+    }
+
+    #[inline]
     fn flush(&mut self) -> Result<(), crate::io::Error> {
         Ok(())
     }
@@ -1193,9 +1377,9 @@ pub fn to_canonical_vec<T: ?Sized + ser::Serialize>(value: &T) -> Result<Vec<u8>
 /// [`Write`], sorting map keys in the given [`KeyOrder`].
 ///
 /// See [`Value::canonicalize_with`](crate::Value::canonicalize_with) for
-/// the exact normalization rules. The value is buffered as a
-/// [`Value`](crate::Value) in order to sort map keys, so this is more
-/// expensive than [`to_writer`].
+/// the exact normalization rules. Map entries are buffered while their keys
+/// are sorted and checked for duplicates, and the complete output is
+/// validated before any bytes are written to `writer`.
 ///
 /// Maps with duplicate keys (after normalization) are rejected before
 /// anything is written.
@@ -1205,8 +1389,6 @@ pub fn to_canonical_writer_with<T: ?Sized + ser::Serialize, W: Write>(
     mut writer: W,
     order: KeyOrder,
 ) -> Result<(), Error> {
-    // Encoding in one pass into a buffer keeps a failed map from leaving
-    // partial output, without canonicalizing the Value tree in place first.
     let bytes = to_canonical_vec_with(value, order)?;
     Ok(writer.write_all(&bytes)?)
 }
@@ -1220,10 +1402,7 @@ pub fn to_canonical_vec_with<T: ?Sized + ser::Serialize>(
     value: &T,
     order: KeyOrder,
 ) -> Result<Vec<u8>, Error> {
-    let value = crate::value::Value::serialized(value)?;
-    let mut buffer = Vec::new();
-    crate::value::canonical_to_writer(&value, VecWriter(&mut buffer), order)?;
-    Ok(buffer)
+    crate::value::canonical_to_vec(value, order)
 }
 
 #[cfg(test)]

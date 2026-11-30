@@ -40,6 +40,14 @@ pub trait Write {
     /// Writes all of `data`.
     fn write_all(&mut self, data: &[u8]) -> Result<(), Error>;
 
+    /// Writes a single byte.
+    ///
+    /// The default implementation forwards to [`write_all`](Self::write_all).
+    #[inline]
+    fn write_byte(&mut self, byte: u8) -> Result<(), Error> {
+        self.write_all(&[byte])
+    }
+
     /// Reserves capacity for at least `additional` more bytes, if the
     /// writer has a meaningful capacity concept.
     ///
@@ -166,6 +174,16 @@ mod no_std {
         }
 
         #[inline]
+        fn write_byte(&mut self, byte: u8) -> Result<(), Error> {
+            let Some((first, tail)) = core::mem::take(self).split_first_mut() else {
+                return Err(ErrorKind::WriteZero.into());
+            };
+            *first = byte;
+            *self = tail;
+            Ok(())
+        }
+
+        #[inline]
         fn flush(&mut self) -> Result<(), Error> {
             Ok(())
         }
@@ -176,6 +194,12 @@ mod no_std {
         #[inline]
         fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
             self.extend_from_slice(data);
+            Ok(())
+        }
+
+        #[inline]
+        fn write_byte(&mut self, byte: u8) -> Result<(), Error> {
+            self.push(byte);
             Ok(())
         }
 
@@ -194,6 +218,11 @@ mod no_std {
         #[inline]
         fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
             (**self).write_all(data)
+        }
+
+        #[inline]
+        fn write_byte(&mut self, byte: u8) -> Result<(), Error> {
+            (**self).write_byte(byte)
         }
 
         #[inline]

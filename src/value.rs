@@ -14,7 +14,7 @@ mod de;
 mod integer;
 mod ser;
 
-pub(crate) use canonical::to_writer as canonical_to_writer;
+pub(crate) use canonical::serialize_to_vec as canonical_to_vec;
 pub use canonical::KeyOrder;
 pub use integer::Integer;
 
@@ -119,14 +119,19 @@ pub enum Value {
 /// ```
 impl core::fmt::Debug for Value {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut out = String::new();
-        crate::diag::write_value_pretty(&mut out, self, 0, crate::de::DEFAULT_RECURSION_LIMIT)?;
-        f.write_str(&out)
+        crate::diag::write_value(f, self, Some(0), crate::de::DEFAULT_RECURSION_LIMIT)
     }
 }
 
 macro_rules! accessors {
-    ($(#[doc = $doc:literal] $is:ident $as:ident $into:ident($variant:ident) -> $t:ty;)+) => {
+    (
+        ref {
+            $(#[doc = $doc:literal] $is:ident $as:ident $as_mut:ident $into:ident($variant:ident) -> &$as_ty:ty, $owned_ty:ty;)+
+        }
+        copy {
+            $(#[doc = $cdoc:literal] $cis:ident $cas:ident $cinto:ident($cvariant:ident) -> $cty:ty;)+
+        }
+    ) => {
         $(
             #[doc = concat!("Returns true if the value is ", $doc, ".")]
             #[inline]
@@ -136,7 +141,16 @@ macro_rules! accessors {
 
             #[doc = concat!("If the value is ", $doc, ", returns a reference to it. Returns `None` otherwise.")]
             #[inline]
-            pub fn $as(&self) -> Option<&$t> {
+            pub fn $as(&self) -> Option<&$as_ty> {
+                match self {
+                    Value::$variant(x) => Some(x),
+                    _ => None,
+                }
+            }
+
+            #[doc = concat!("If the value is ", $doc, ", returns a mutable reference to it. Returns `None` otherwise.")]
+            #[inline]
+            pub fn $as_mut(&mut self) -> Option<&mut $owned_ty> {
                 match self {
                     Value::$variant(x) => Some(x),
                     _ => None,
@@ -145,9 +159,34 @@ macro_rules! accessors {
 
             #[doc = concat!("If the value is ", $doc, ", returns it as `Ok`. Returns `Err(self)` otherwise.")]
             #[inline]
-            pub fn $into(self) -> Result<$t, Self> {
+            pub fn $into(self) -> Result<$owned_ty, Self> {
                 match self {
                     Value::$variant(x) => Ok(x),
+                    other => Err(other),
+                }
+            }
+        )+
+        $(
+            #[doc = concat!("Returns true if the value is ", $cdoc, ".")]
+            #[inline]
+            pub fn $cis(&self) -> bool {
+                matches!(self, Value::$cvariant(..))
+            }
+
+            #[doc = concat!("If the value is ", $cdoc, ", returns it. Returns `None` otherwise.")]
+            #[inline]
+            pub fn $cas(&self) -> Option<$cty> {
+                match self {
+                    Value::$cvariant(x) => Some(*x),
+                    _ => None,
+                }
+            }
+
+            #[doc = concat!("If the value is ", $cdoc, ", returns it as `Ok`. Returns `Err(self)` otherwise.")]
+            #[inline]
+            pub fn $cinto(self) -> Result<$cty, Self> {
+                match self {
+                    Value::$cvariant(x) => Ok(x),
                     other => Err(other),
                 }
             }
@@ -157,114 +196,31 @@ macro_rules! accessors {
 
 impl Value {
     accessors! {
-        #[doc = "a byte string"]
-        is_bytes as_bytes into_bytes(Bytes) -> Vec<u8>;
+        ref {
+            #[doc = "a byte string"]
+            is_bytes as_bytes as_bytes_mut into_bytes(Bytes) -> &Vec<u8>, Vec<u8>;
 
-        #[doc = "an array"]
-        is_array as_array into_array(Array) -> Vec<Value>;
+            #[doc = "a text string"]
+            is_text as_text as_text_mut into_text(Text) -> &str, String;
 
-        #[doc = "a map"]
-        is_map as_map into_map(Map) -> Vec<(Value, Value)>;
-    }
+            #[doc = "an array"]
+            is_array as_array as_array_mut into_array(Array) -> &Vec<Value>, Vec<Value>;
 
-    /// Returns true if the value is an integer.
-    #[inline]
-    pub fn is_integer(&self) -> bool {
-        matches!(self, Value::Integer(..))
-    }
-
-    /// If the value is an integer, returns it. Returns `None` otherwise.
-    #[inline]
-    pub fn as_integer(&self) -> Option<Integer> {
-        match self {
-            Value::Integer(x) => Some(*x),
-            _ => None,
+            #[doc = "a map"]
+            is_map as_map as_map_mut into_map(Map) -> &Vec<(Value, Value)>, Vec<(Value, Value)>;
         }
-    }
+        copy {
+            #[doc = "an integer"]
+            is_integer as_integer into_integer(Integer) -> Integer;
 
-    /// If the value is an integer, returns it as `Ok`. Returns `Err(self)`
-    /// otherwise.
-    #[inline]
-    pub fn into_integer(self) -> Result<Integer, Self> {
-        match self {
-            Value::Integer(x) => Ok(x),
-            other => Err(other),
-        }
-    }
+            #[doc = "a float"]
+            is_float as_float into_float(Float) -> f64;
 
-    /// Returns true if the value is a float.
-    #[inline]
-    pub fn is_float(&self) -> bool {
-        matches!(self, Value::Float(..))
-    }
+            #[doc = "a boolean"]
+            is_bool as_bool into_bool(Bool) -> bool;
 
-    /// If the value is a float, returns it. Returns `None` otherwise.
-    #[inline]
-    pub fn as_float(&self) -> Option<f64> {
-        match self {
-            Value::Float(x) => Some(*x),
-            _ => None,
-        }
-    }
-
-    /// If the value is a float, returns it as `Ok`. Returns `Err(self)`
-    /// otherwise.
-    #[inline]
-    pub fn into_float(self) -> Result<f64, Self> {
-        match self {
-            Value::Float(x) => Ok(x),
-            other => Err(other),
-        }
-    }
-
-    /// Returns true if the value is a text string.
-    #[inline]
-    pub fn is_text(&self) -> bool {
-        matches!(self, Value::Text(..))
-    }
-
-    /// If the value is a text string, returns a reference to it. Returns
-    /// `None` otherwise.
-    #[inline]
-    pub fn as_text(&self) -> Option<&str> {
-        match self {
-            Value::Text(x) => Some(x),
-            _ => None,
-        }
-    }
-
-    /// If the value is a text string, returns it as `Ok`. Returns
-    /// `Err(self)` otherwise.
-    #[inline]
-    pub fn into_text(self) -> Result<String, Self> {
-        match self {
-            Value::Text(x) => Ok(x),
-            other => Err(other),
-        }
-    }
-
-    /// Returns true if the value is a boolean.
-    #[inline]
-    pub fn is_bool(&self) -> bool {
-        matches!(self, Value::Bool(..))
-    }
-
-    /// If the value is a boolean, returns it. Returns `None` otherwise.
-    #[inline]
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Value::Bool(x) => Some(*x),
-            _ => None,
-        }
-    }
-
-    /// If the value is a boolean, returns it as `Ok`. Returns `Err(self)`
-    /// otherwise.
-    #[inline]
-    pub fn into_bool(self) -> Result<bool, Self> {
-        match self {
-            Value::Bool(x) => Ok(x),
-            other => Err(other),
+            #[doc = "a CBOR simple value"]
+            is_simple as_simple into_simple(Simple) -> crate::Simple;
         }
     }
 
@@ -272,32 +228,6 @@ impl Value {
     #[inline]
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
-    }
-
-    /// Returns true if the value is a CBOR simple value.
-    #[inline]
-    pub fn is_simple(&self) -> bool {
-        matches!(self, Value::Simple(..))
-    }
-
-    /// If the value is a CBOR simple value, returns it. Returns `None`
-    /// otherwise.
-    #[inline]
-    pub fn as_simple(&self) -> Option<crate::Simple> {
-        match self {
-            Value::Simple(x) => Some(*x),
-            _ => None,
-        }
-    }
-
-    /// If the value is a CBOR simple value, returns it as `Ok`. Returns
-    /// `Err(self)` otherwise.
-    #[inline]
-    pub fn into_simple(self) -> Result<crate::Simple, Self> {
-        match self {
-            Value::Simple(x) => Ok(x),
-            other => Err(other),
-        }
     }
 
     /// Returns true if the value is a tag.
@@ -316,56 +246,6 @@ impl Value {
         }
     }
 
-    /// If the value is a tag, returns the pair of the tag number and the
-    /// inner value as `Ok`. Returns `Err(self)` otherwise.
-    #[inline]
-    pub fn into_tag(self) -> Result<(u64, Box<Value>), Self> {
-        match self {
-            Value::Tag(tag, data) => Ok((tag, data)),
-            other => Err(other),
-        }
-    }
-
-    /// If the value is a byte string, returns a mutable reference to it.
-    /// Returns `None` otherwise.
-    #[inline]
-    pub fn as_bytes_mut(&mut self) -> Option<&mut Vec<u8>> {
-        match self {
-            Value::Bytes(x) => Some(x),
-            _ => None,
-        }
-    }
-
-    /// If the value is a text string, returns a mutable reference to it.
-    /// Returns `None` otherwise.
-    #[inline]
-    pub fn as_text_mut(&mut self) -> Option<&mut String> {
-        match self {
-            Value::Text(x) => Some(x),
-            _ => None,
-        }
-    }
-
-    /// If the value is an array, returns a mutable reference to it. Returns
-    /// `None` otherwise.
-    #[inline]
-    pub fn as_array_mut(&mut self) -> Option<&mut Vec<Value>> {
-        match self {
-            Value::Array(x) => Some(x),
-            _ => None,
-        }
-    }
-
-    /// If the value is a map, returns a mutable reference to it. Returns
-    /// `None` otherwise.
-    #[inline]
-    pub fn as_map_mut(&mut self) -> Option<&mut Vec<(Value, Value)>> {
-        match self {
-            Value::Map(x) => Some(x),
-            _ => None,
-        }
-    }
-
     /// If the value is a tag, returns mutable references to the tag number
     /// and the inner value. Returns `None` otherwise.
     #[inline]
@@ -373,6 +253,16 @@ impl Value {
         match self {
             Value::Tag(tag, data) => Some((tag, data.as_mut())),
             _ => None,
+        }
+    }
+
+    /// If the value is a tag, returns the pair of the tag number and the
+    /// inner value as `Ok`. Returns `Err(self)` otherwise.
+    #[inline]
+    pub fn into_tag(self) -> Result<(u64, Box<Value>), Self> {
+        match self {
+            Value::Tag(tag, data) => Ok((tag, data)),
+            other => Err(other),
         }
     }
 }
@@ -402,9 +292,7 @@ impl Value {
 /// ```
 impl core::fmt::Display for Value {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let mut out = String::new();
-        crate::diag::write_value(&mut out, self, crate::de::DEFAULT_RECURSION_LIMIT)?;
-        f.write_str(&out)
+        crate::diag::write_value(f, self, None, crate::de::DEFAULT_RECURSION_LIMIT)
     }
 }
 

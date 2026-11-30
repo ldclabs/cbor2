@@ -20,6 +20,8 @@ proc-macro = true
 [features]
 # Selected by runtimes with grouped flatten fields.
 runtime-1-2-0 = []
+# Selected by runtimes that accept declared field aliases in grouped flatten deserialization.
+runtime-1-2-1 = ["runtime-1-2-0"]
 
 [dependencies]
 proc-macro-crate = "3.5"

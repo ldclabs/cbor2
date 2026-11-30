@@ -54,7 +54,7 @@ tokio = ["std", "dep:tokio"]
 # Derived code calls hidden runtime entry points (`cbor2::__private`); raise
 # this requirement when the derive starts relying on newer ones.
 cbor2-derive = { path = "cbor2-derive", version = "1.2.0", optional = true, features = [
-  "runtime-1-2-0",
+  "runtime-1-2-1",
 ] }
 futures-io = { version = "0.3", optional = true }
 iref = { version = "5.0", default-features = false, optional = true }

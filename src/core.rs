@@ -187,10 +187,49 @@ impl<W: Write> Encoder<W> {
     // into fixed-size stores, which beats funneling every width through one
     // variable-length buffer.
     #[inline]
+    pub(crate) fn push_u8(&mut self, major: u8, value: u8) -> Result<(), crate::io::Error> {
+        let prefix = major << 5;
+        if value <= 23 {
+            self.0.write_byte(prefix | value)
+        } else {
+            self.0.write_all(&[prefix | 24, value])
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_u16(&mut self, major: u8, value: u16) -> Result<(), crate::io::Error> {
+        let prefix = major << 5;
+        if value <= 23 {
+            self.0.write_byte(prefix | value as u8)
+        } else if value <= u8::MAX as u16 {
+            self.0.write_all(&[prefix | 24, value as u8])
+        } else {
+            let b = value.to_be_bytes();
+            self.0.write_all(&[prefix | 25, b[0], b[1]])
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_u32(&mut self, major: u8, value: u32) -> Result<(), crate::io::Error> {
+        let prefix = major << 5;
+        if value <= 23 {
+            self.0.write_byte(prefix | value as u8)
+        } else if value <= u8::MAX as u32 {
+            self.0.write_all(&[prefix | 24, value as u8])
+        } else if value <= u16::MAX as u32 {
+            let b = (value as u16).to_be_bytes();
+            self.0.write_all(&[prefix | 25, b[0], b[1]])
+        } else {
+            let b = value.to_be_bytes();
+            self.0.write_all(&[prefix | 26, b[0], b[1], b[2], b[3]])
+        }
+    }
+
+    #[inline]
     pub(crate) fn push_uint(&mut self, major: u8, value: u64) -> Result<(), crate::io::Error> {
         let prefix = major << 5;
         match value {
-            x if x <= 23 => self.0.write_all(&[prefix | x as u8]),
+            x if x <= 23 => self.0.write_byte(prefix | x as u8),
             x if x <= u8::MAX as u64 => self.0.write_all(&[prefix | 24, x as u8]),
             x if x <= u16::MAX as u64 => {
                 let b = (x as u16).to_be_bytes();
@@ -216,7 +255,7 @@ impl<W: Write> Encoder<W> {
     ) -> Result<(), crate::io::Error> {
         match len {
             Some(len) => self.push_uint(major, len as u64),
-            None => self.0.write_all(&[(major << 5) | 31]),
+            None => self.0.write_byte((major << 5) | 31),
         }
     }
 
@@ -248,7 +287,7 @@ impl<W: Write> Encoder<W> {
     #[inline]
     pub(crate) fn simple(&mut self, value: u8) -> Result<(), crate::io::Error> {
         match value {
-            0..=23 => self.0.write_all(&[0xe0 | value]),
+            0..=23 => self.0.write_byte(0xe0 | value),
             24..=31 => Err(crate::io::ErrorKind::Other.into()),
             value => self.0.write_all(&[0xf8, value]),
         }
@@ -306,7 +345,7 @@ impl<W: Write> Encoder<W> {
             Header::Array(x) => self.array(x),
             Header::Map(x) => self.map(x),
             Header::Tag(x) => self.tag(x),
-            Header::Break => self.0.write_all(&[0xff]),
+            Header::Break => self.0.write_byte(0xff),
             Header::Simple(x) => self.simple(x),
             Header::Float(x) => self.float(x),
         }
@@ -377,13 +416,6 @@ pub struct Decoder<R> {
     offset: usize,
     pushback: Option<(Header, usize)>,
     mark: usize,
-    // The wire bytes of the most recently parsed header, so a recording
-    // can be seeded when it starts behind a pushed-back header.
-    #[cfg(feature = "alloc")]
-    last_header: ([u8; 9], u8),
-    // When active, a byte-exact copy of everything read from the wire.
-    #[cfg(feature = "alloc")]
-    record: Option<Vec<u8>>,
 }
 
 impl<R: Read> From<R> for Decoder<R> {
@@ -394,22 +426,14 @@ impl<R: Read> From<R> for Decoder<R> {
             offset: 0,
             pushback: None,
             mark: 0,
-            #[cfg(feature = "alloc")]
-            last_header: ([0; 9], 0),
-            #[cfg(feature = "alloc")]
-            record: None,
         }
     }
 }
 
 #[inline]
-pub(crate) fn decode_header(
-    raw: &[u8; 9],
-    arg: Option<u64>,
-    start: usize,
-) -> Result<Header, Error> {
-    let major = raw[0] >> 5;
-    let minor = raw[0] & 0b00011111;
+pub(crate) fn decode_header(first: u8, arg: Option<u64>, start: usize) -> Result<Header, Error> {
+    let major = first >> 5;
+    let minor = first & 0b0001_1111;
 
     // On 64-bit targets every u64 length fits in usize; on smaller
     // targets an unrepresentable length is reported as a syntax error
@@ -438,15 +462,17 @@ pub(crate) fn decode_header(
             x @ 0..=23 => Header::Simple(x),
             // RFC 8949 §3.3: a 0xf8 prefix followed by a byte less than
             // 0x20 is not well-formed.
-            24 if raw[1] >= 32 => Header::Simple(raw[1]),
-            24 => return Err(Error::Syntax(start)),
-            25 => Header::Float(f16_to_f64(u16::from_be_bytes([raw[1], raw[2]]))),
-            26 => Header::Float(f32_to_f64(u32::from_be_bytes([
-                raw[1], raw[2], raw[3], raw[4],
-            ]))),
-            27 => Header::Float(f64::from_bits(u64::from_be_bytes([
-                raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
-            ]))),
+            24 => {
+                let byte = arg.unwrap_or(0) as u8;
+                if byte >= 32 {
+                    Header::Simple(byte)
+                } else {
+                    return Err(Error::Syntax(start));
+                }
+            }
+            25 => Header::Float(f16_to_f64(arg.unwrap_or(0) as u16)),
+            26 => Header::Float(f32_to_f64(arg.unwrap_or(0) as u32)),
+            27 => Header::Float(f64::from_bits(arg.unwrap_or(0))),
             31 => Header::Break,
             _ => return Err(Error::Syntax(start)),
         },
@@ -470,12 +496,55 @@ impl<R: Read> Decoder<R> {
         let start = self.offset;
         self.mark = start;
 
+        let mut first = [0u8; 1];
+        self.read_exact(&mut first)?;
+        let first = first[0];
+        let arg = match first & 0b0001_1111 {
+            x @ 0..=23 => Some(u64::from(x)),
+            24 => {
+                let mut b = [0u8; 1];
+                self.read_exact(&mut b)?;
+                Some(u64::from(b[0]))
+            }
+            25 => {
+                let mut b = [0u8; 2];
+                self.read_exact(&mut b)?;
+                Some(u64::from(u16::from_be_bytes(b)))
+            }
+            26 => {
+                let mut b = [0u8; 4];
+                self.read_exact(&mut b)?;
+                Some(u64::from(u32::from_be_bytes(b)))
+            }
+            27 => {
+                let mut b = [0u8; 8];
+                self.read_exact(&mut b)?;
+                Some(u64::from_be_bytes(b))
+            }
+            31 => None,
+            _ => return Err(Error::Syntax(start)),
+        };
+
+        decode_header(first, arg, start)
+    }
+
+    // Pulls a header and retains its exact wire bytes in `last` so a
+    // subsequent `push` + `RawValue` capture reproduces non-preferred widths.
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn pull_with_raw(&mut self, last: &mut ([u8; 9], u8)) -> Result<Header, Error> {
+        if let Some((header, end)) = self.pushback.take() {
+            self.mark = self.offset;
+            self.offset = end;
+            return Ok(header);
+        }
+
+        let start = self.offset;
+        self.mark = start;
+
         let mut raw = [0u8; 9];
         self.read_exact(&mut raw[..1])?;
-
-        let minor = raw[0] & 0b00011111;
-
-        let (arg, raw_len) = match minor {
+        let (arg, raw_len) = match raw[0] & 0b0001_1111 {
             x @ 0..=23 => (Some(u64::from(x)), 1),
             24 => {
                 self.read_exact(&mut raw[1..2])?;
@@ -507,18 +576,21 @@ impl<R: Read> Decoder<R> {
             _ => return Err(Error::Syntax(start)),
         };
 
-        // Remember the exact wire spelling of this header: the argument
-        // width is given by the minor value, so the bytes reconstruct
-        // losslessly even for non-preferred encodings.
-        #[cfg(feature = "alloc")]
-        {
-            self.last_header.0 = raw;
-            self.last_header.1 = raw_len;
-        }
-        #[cfg(not(feature = "alloc"))]
-        let _ = raw_len;
+        last.0 = raw;
+        last.1 = raw_len;
+        decode_header(raw[0], arg, start)
+    }
 
-        decode_header(&raw, arg, start)
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn has_pushback(&self) -> bool {
+        self.pushback.is_some()
+    }
+
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(crate) fn reader_mut(&mut self) -> &mut R {
+        &mut self.reader
     }
 
     /// Pushes a header back into the decoder, to be returned by the next
@@ -553,31 +625,7 @@ impl<R: Read> Decoder<R> {
         debug_assert!(self.pushback.is_none());
         self.reader.read_exact(data)?;
         self.offset += data.len();
-        #[cfg(feature = "alloc")]
-        if let Some(record) = &mut self.record {
-            record.extend_from_slice(data);
-        }
         Ok(())
-    }
-
-    // Starts a byte-exact recording of everything read from the wire.
-    // A pushed-back header was consumed before the recording began, so
-    // its wire bytes seed the buffer; re-pulling it reads nothing and
-    // records nothing, keeping the copy aligned with the stream.
-    #[cfg(feature = "alloc")]
-    pub(crate) fn start_recording(&mut self) {
-        let mut record = Vec::new();
-        if self.pushback.is_some() {
-            let (raw, raw_len) = &self.last_header;
-            record.extend_from_slice(&raw[..*raw_len as usize]);
-        }
-        self.record = Some(record);
-    }
-
-    // Stops recording and returns the bytes read since it started.
-    #[cfg(feature = "alloc")]
-    pub(crate) fn take_recording(&mut self) -> Vec<u8> {
-        self.record.take().unwrap_or_default()
     }
 
     // Appends `len` body bytes to `out`, growing the buffer as data arrives
@@ -656,14 +704,10 @@ impl<R: Read> Decoder<R> {
 
 // The slice-specialized decoding fast paths. They are available in every
 // configuration (the copy-free `validate_slice` builds on them without
-// `alloc`); only the recording bookkeeping inside is `alloc`-gated.
+// `alloc`).
 impl Decoder<&[u8]> {
     #[inline]
     fn slice_eof_after_prefix(&mut self) -> Error {
-        #[cfg(feature = "alloc")]
-        if let Some(record) = &mut self.record {
-            record.push(self.reader[0]);
-        }
         self.reader = &self.reader[1..];
         self.offset += 1;
         crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof).into()
@@ -677,22 +721,6 @@ impl Decoder<&[u8]> {
             Some(bytes) => Ok(bytes.try_into().expect("slice of length N")),
             None => Err(self.slice_eof_after_prefix()),
         }
-    }
-
-    #[inline]
-    fn finish_slice_header(&mut self, raw: [u8; 9], raw_len: u8) {
-        #[cfg(feature = "alloc")]
-        {
-            self.last_header.0 = raw;
-            self.last_header.1 = raw_len;
-            if let Some(record) = &mut self.record {
-                record.extend_from_slice(&raw[..raw_len as usize]);
-            }
-        }
-        #[cfg(not(feature = "alloc"))]
-        let _ = raw;
-        self.reader = &self.reader[raw_len as usize..];
-        self.offset += raw_len as usize;
     }
 }
 
@@ -806,41 +834,30 @@ impl<'de> Decoder<&'de [u8]> {
         let start = self.offset;
         self.mark = start;
 
-        if self.reader.is_empty() {
+        let Some(&first) = self.reader.first() else {
             return Err(crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof).into());
-        }
+        };
 
-        let mut raw = [0u8; 9];
-        raw[0] = self.reader[0];
-        let (arg, raw_len) = match raw[0] & 0b00011111 {
+        let (arg, raw_len) = match first & 0b0001_1111 {
             x @ 0..=23 => (Some(u64::from(x)), 1),
-            24 => {
-                let b = self.slice_arg::<1>()?;
-                raw[1] = b[0];
-                (Some(u64::from(b[0])), 2)
-            }
-            25 => {
-                let b = self.slice_arg::<2>()?;
-                raw[1..3].copy_from_slice(&b);
-                (Some(u64::from(u16::from_be_bytes(b))), 3)
-            }
-            26 => {
-                let b = self.slice_arg::<4>()?;
-                raw[1..5].copy_from_slice(&b);
-                (Some(u64::from(u32::from_be_bytes(b))), 5)
-            }
-            27 => {
-                let b = self.slice_arg::<8>()?;
-                raw[1..9].copy_from_slice(&b);
-                (Some(u64::from_be_bytes(b)), 9)
-            }
+            24 => (Some(u64::from(self.slice_arg::<1>()?[0])), 2),
+            25 => (
+                Some(u64::from(u16::from_be_bytes(self.slice_arg::<2>()?))),
+                3,
+            ),
+            26 => (
+                Some(u64::from(u32::from_be_bytes(self.slice_arg::<4>()?))),
+                5,
+            ),
+            27 => (Some(u64::from_be_bytes(self.slice_arg::<8>()?)), 9),
             31 => (None, 1),
             _ => return Err(Error::Syntax(start)),
         };
 
-        self.finish_slice_header(raw, raw_len);
+        self.reader = &self.reader[raw_len..];
+        self.offset += raw_len;
 
-        decode_header(&raw, arg, start)
+        decode_header(first, arg, start)
     }
 
     /// Borrows exactly `len` body bytes from the underlying slice.
@@ -859,10 +876,6 @@ impl<'de> Decoder<&'de [u8]> {
         let (head, tail) = self.reader.split_at(len);
         self.reader = tail;
         self.offset += len;
-        #[cfg(feature = "alloc")]
-        if let Some(record) = &mut self.record {
-            record.extend_from_slice(head);
-        }
         Ok(head)
     }
 }
@@ -921,7 +934,7 @@ pub(crate) fn f32_to_f64(bits: u32) -> f64 {
 pub fn f64_to_f32(value: f64) -> Option<u32> {
     let bits = value.to_bits();
 
-    let single = if value.is_nan() {
+    if value.is_nan() {
         // Narrow bit by bit: numeric casts may quieten or canonicalize a
         // NaN, losing the payload the caller asked to preserve.
         if bits & ((1 << 29) - 1) != 0 {
@@ -929,15 +942,12 @@ pub fn f64_to_f32(value: f64) -> Option<u32> {
         }
         let sign = ((bits >> 32) & 0x8000_0000) as u32;
         let frac = ((bits >> 29) & 0x007f_ffff) as u32;
-        sign | 0x7f80_0000 | frac
-    } else {
-        (value as f32).to_bits()
-    };
+        return Some(sign | 0x7f80_0000 | frac);
+    }
 
-    // Belt and braces: only report success on an exact bit-level round trip
-    // through the same widening the decoder performs.
-    if f32_to_f64(single).to_bits() == bits {
-        Some(single)
+    let single = value as f32;
+    if f64::from(single).to_bits() == bits {
+        Some(single.to_bits())
     } else {
         None
     }
@@ -951,38 +961,30 @@ pub fn f64_to_f16(value: f64) -> Option<u16> {
     let exp = ((bits >> 52) & 0x7ff) as i32;
     let frac = bits & 0x000f_ffff_ffff_ffff;
 
-    let half = if exp == 0x7ff {
+    if exp == 0x7ff {
         if frac & ((1 << 42) - 1) != 0 {
             return None;
         }
-        sign | 0x7c00 | (frac >> 42) as u16
-    } else {
-        let unbiased = exp - 1023;
-        if exp == 0 && frac == 0 {
-            sign // ±0.0
-        } else if (-14..=15).contains(&unbiased) {
-            // Candidate for an f16 normal: the low 42 fraction bits must
-            // be zero for the conversion to be exact.
-            if frac & ((1 << 42) - 1) != 0 {
-                return None;
-            }
-            sign | (((unbiased + 15) as u16) << 10) | (frac >> 42) as u16
-        } else if (-24..-14).contains(&unbiased) {
-            // Candidate for an f16 subnormal.
-            let mantissa = (1u64 << 52) | frac;
-            let shift = 42 + (-14 - unbiased);
-            if mantissa & ((1 << shift) - 1) != 0 {
-                return None;
-            }
-            sign | (mantissa >> shift) as u16
-        } else {
+        return Some(sign | 0x7c00 | (frac >> 42) as u16);
+    }
+
+    let unbiased = exp - 1023;
+    if exp == 0 && frac == 0 {
+        Some(sign) // ±0.0
+    } else if (-14..=15).contains(&unbiased) {
+        // Candidate for an f16 normal: the low 42 fraction bits must be zero.
+        if frac & ((1 << 42) - 1) != 0 {
             return None;
         }
-    };
-
-    // Belt and braces: only report success on an exact bit-level round trip.
-    if f16_to_f64(half).to_bits() == bits {
-        Some(half)
+        Some(sign | (((unbiased + 15) as u16) << 10) | (frac >> 42) as u16)
+    } else if (-24..-14).contains(&unbiased) {
+        // Candidate for an f16 subnormal.
+        let mantissa = (1u64 << 52) | frac;
+        let shift = 42 + (-14 - unbiased);
+        if mantissa & ((1 << shift) - 1) != 0 {
+            return None;
+        }
+        Some(sign | (mantissa >> shift) as u16)
     } else {
         None
     }

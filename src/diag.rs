@@ -9,7 +9,7 @@
 //! `ilbs<<...>>` and `ilts<<...>>` and retain their chunk boundaries.
 //! Very large bignums use explicit tag/bytes notation to bound rendering work.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::fmt::Write as _;
 
 use crate::core::{simple, tag, Decoder, Header};
@@ -57,11 +57,7 @@ pub fn diagnostic<R: Read>(reader: R) -> Result<String, Error> {
 /// This is the same operation as [`diagnostic`], named for the formal CDN
 /// terminology in `draft-ietf-cbor-edn-literals`.
 pub fn to_cdn<R: Read>(reader: R) -> Result<String, Error> {
-    let mut decoder = Decoder::from(reader);
-    let mut out = String::new();
-    item(&mut decoder, &mut out, DEFAULT_RECURSION_LIMIT, None, None)?;
-    expect_eof(&mut decoder)?;
-    Ok(out)
+    render(reader, None, None)
 }
 
 /// Like [`diagnostic`], but pretty-prints arrays and maps with two-space
@@ -81,17 +77,7 @@ pub fn diagnostic_pretty<R: Read>(reader: R) -> Result<String, Error> {
 /// Like [`to_cdn`], but pretty-prints arrays and maps with two-space
 /// indentation, one element per line.
 pub fn to_cdn_pretty<R: Read>(reader: R) -> Result<String, Error> {
-    let mut decoder = Decoder::from(reader);
-    let mut out = String::new();
-    item(
-        &mut decoder,
-        &mut out,
-        DEFAULT_RECURSION_LIMIT,
-        Some(0),
-        None,
-    )?;
-    expect_eof(&mut decoder)?;
-    Ok(out)
+    render(reader, Some(0), None)
 }
 
 /// Like [`diagnostic_pretty`], but annotates integer map keys with matching
@@ -125,396 +111,328 @@ pub fn to_cdn_pretty_with_key_comments<R: Read>(
     reader: R,
     keys: &[(&str, i128)],
 ) -> Result<String, Error> {
-    let mut decoder = Decoder::from(reader);
-    let mut out = String::new();
-    item(
-        &mut decoder,
-        &mut out,
-        DEFAULT_RECURSION_LIMIT,
-        Some(0),
-        Some(keys),
-    )?;
-    expect_eof(&mut decoder)?;
-    Ok(out)
+    render(reader, Some(0), Some(keys))
 }
 
-// `indent`: `None` = compact, `Some(level)` = pretty with current depth.
-fn item<'a, R: Read>(
-    decoder: &mut Decoder<R>,
-    out: &mut String,
-    depth: usize,
+fn render<'a, R: Read>(
+    reader: R,
     indent: Option<usize>,
     key_comments: Option<&'a [(&'a str, i128)]>,
-) -> Result<(), Error> {
-    let offset = decoder.offset();
-    let header = decoder.pull()?;
-    item_header(decoder, header, out, offset, depth, indent, key_comments)
+) -> Result<String, Error> {
+    let mut renderer = Renderer {
+        decoder: Decoder::from(reader),
+        out: String::new(),
+        scratch: [0u8; 1024],
+        key_comments,
+    };
+    renderer.item(DEFAULT_RECURSION_LIMIT, indent)?;
+    expect_eof(&mut renderer.decoder)?;
+    Ok(renderer.out)
 }
 
-fn item_header<'a, R: Read>(
-    decoder: &mut Decoder<R>,
-    header: Header,
-    out: &mut String,
-    offset: usize,
-    depth: usize,
-    indent: Option<usize>,
+struct Renderer<'a, R> {
+    decoder: Decoder<R>,
+    out: String,
+    scratch: [u8; 1024],
     key_comments: Option<&'a [(&'a str, i128)]>,
-) -> Result<(), Error> {
-    if depth == 0 {
-        return Err(Error::RecursionLimitExceeded);
+}
+
+impl<'a, R: Read> Renderer<'a, R> {
+    // `indent`: `None` = compact, `Some(level)` = pretty with current depth.
+    fn item(&mut self, depth: usize, indent: Option<usize>) -> Result<(), Error> {
+        let offset = self.decoder.offset();
+        let header = self.decoder.pull()?;
+        self.item_header(header, offset, depth, indent)
     }
 
-    match header {
-        Header::Positive(x) => {
-            let _ = write!(out, "{x}");
-            Ok(())
+    fn item_header(
+        &mut self,
+        header: Header,
+        offset: usize,
+        depth: usize,
+        indent: Option<usize>,
+    ) -> Result<(), Error> {
+        if depth == 0 {
+            return Err(Error::RecursionLimitExceeded);
         }
 
-        Header::Negative(x) => {
-            let _ = write!(out, "{}", -1 - i128::from(x));
-            Ok(())
-        }
+        match header {
+            Header::Positive(x) => {
+                let _ = write!(self.out, "{x}");
+                Ok(())
+            }
 
-        Header::Float(x) => {
-            write_float(out, x);
-            Ok(())
-        }
+            Header::Negative(x) => {
+                let _ = write!(self.out, "{}", -1 - i128::from(x));
+                Ok(())
+            }
 
-        Header::Simple(simple::FALSE) => {
-            out.push_str("false");
-            Ok(())
-        }
-        Header::Simple(simple::TRUE) => {
-            out.push_str("true");
-            Ok(())
-        }
-        Header::Simple(simple::NULL) => {
-            out.push_str("null");
-            Ok(())
-        }
-        Header::Simple(simple::UNDEFINED) => {
-            out.push_str("undefined");
-            Ok(())
-        }
-        Header::Simple(x) => {
-            let _ = write!(out, "simple({x})");
-            Ok(())
-        }
+            Header::Float(x) => {
+                let _ = write_float(&mut self.out, x);
+                Ok(())
+            }
 
-        Header::Break => Err(Error::Syntax(offset)),
+            Header::Simple(simple::FALSE) => {
+                self.out.push_str("false");
+                Ok(())
+            }
+            Header::Simple(simple::TRUE) => {
+                self.out.push_str("true");
+                Ok(())
+            }
+            Header::Simple(simple::NULL) => {
+                self.out.push_str("null");
+                Ok(())
+            }
+            Header::Simple(simple::UNDEFINED) => {
+                self.out.push_str("undefined");
+                Ok(())
+            }
+            Header::Simple(x) => {
+                let _ = write!(self.out, "simple({x})");
+                Ok(())
+            }
 
-        // Small bignums render as plain integers, like in Appendix A; very
-        // large or non-bytes payloads fall back to the generic tag form.
-        Header::Tag(t @ (tag::BIGPOS | tag::BIGNEG)) => {
-            let offset = decoder.offset();
-            match decoder.pull()? {
-                Header::Bytes(len) => {
-                    let mut payload = Vec::new();
-                    decoder.bytes_body(len, &mut payload)?;
-                    write_bignum(out, t, &payload);
-                    Ok(())
-                }
-                header => {
-                    let _ = write!(out, "{t}(");
-                    item_header(
-                        decoder,
-                        header,
-                        out,
-                        offset,
-                        depth - 1,
-                        indent,
-                        key_comments,
-                    )?;
-                    out.push(')');
-                    Ok(())
+            Header::Break => Err(Error::Syntax(offset)),
+
+            // Small bignums render as plain integers, like in Appendix A; very
+            // large or non-bytes payloads fall back to the generic tag form.
+            Header::Tag(t @ (tag::BIGPOS | tag::BIGNEG)) => {
+                let offset = self.decoder.offset();
+                match self.decoder.pull()? {
+                    Header::Bytes(len) => {
+                        let mut payload = Vec::new();
+                        self.decoder.bytes_body(len, &mut payload)?;
+                        let _ = write_bignum(&mut self.out, t, &payload);
+                        Ok(())
+                    }
+                    header => {
+                        let _ = write!(self.out, "{t}(");
+                        self.item_header(header, offset, depth - 1, indent)?;
+                        self.out.push(')');
+                        Ok(())
+                    }
                 }
             }
-        }
 
-        Header::Tag(t) => {
-            let _ = write!(out, "{t}(");
-            item(decoder, out, depth - 1, indent, key_comments)?;
-            out.push(')');
-            Ok(())
-        }
+            Header::Tag(t) => {
+                let _ = write!(self.out, "{t}(");
+                self.item(depth - 1, indent)?;
+                self.out.push(')');
+                Ok(())
+            }
 
-        Header::Bytes(Some(len)) => hex_segment(decoder, out, len),
-        Header::Text(Some(len)) => text_segment(decoder, out, len),
-        Header::Bytes(None) | Header::Text(None) => {
-            let text = header == Header::Text(None);
-            out.push_str(if text { "ilts<<" } else { "ilbs<<" });
-            let mut first = true;
-            loop {
-                let offset = decoder.offset();
-                let chunk = decoder.pull()?;
-                if chunk == Header::Break {
-                    out.push_str(">>");
-                    return Ok(());
+            Header::Bytes(Some(len)) => self.hex_segment(len),
+            Header::Text(Some(len)) => self.text_segment(len),
+            Header::Bytes(None) | Header::Text(None) => {
+                let text = header == Header::Text(None);
+                self.out.push_str(if text { "ilts<<" } else { "ilbs<<" });
+                let mut first = true;
+                loop {
+                    let offset = self.decoder.offset();
+                    let chunk = self.decoder.pull()?;
+                    if chunk == Header::Break {
+                        self.out.push_str(">>");
+                        return Ok(());
+                    }
+                    if !first {
+                        self.out.push_str(", ");
+                    }
+                    first = false;
+                    match chunk {
+                        Header::Text(Some(len)) if text => self.text_segment(len)?,
+                        Header::Bytes(Some(len)) if !text => self.hex_segment(len)?,
+                        _ => return Err(Error::Syntax(offset)),
+                    }
                 }
-                if !first {
-                    out.push_str(", ");
+            }
+
+            Header::Array(len) => self.array(len, depth, indent),
+            Header::Map(len) => self.map(len, depth, indent),
+        }
+    }
+
+    fn array(
+        &mut self,
+        len: Option<usize>,
+        depth: usize,
+        indent: Option<usize>,
+    ) -> Result<(), Error> {
+        let mut remaining = len;
+        let mut first = true;
+        let child_indent = indent.map(|i| i + 1);
+
+        loop {
+            if remaining == Some(0) {
+                break;
+            }
+            let offset = self.decoder.offset();
+            let header = self.decoder.pull()?;
+            if remaining.is_none() && header == Header::Break {
+                break;
+            }
+            if first {
+                match (len.is_none(), indent) {
+                    (false, None) => self.out.push('['),
+                    (false, Some(_)) => self.out.push_str("[\n"),
+                    (true, None) => self.out.push_str("[_ "),
+                    (true, Some(_)) => self.out.push_str("[_\n"),
                 }
                 first = false;
-                match chunk {
-                    Header::Text(Some(len)) if text => text_segment(decoder, out, len)?,
-                    Header::Bytes(Some(len)) if !text => hex_segment(decoder, out, len)?,
-                    _ => return Err(Error::Syntax(offset)),
+            } else if indent.is_some() {
+                self.out.push_str(",\n");
+            } else {
+                self.out.push_str(", ");
+            }
+            if let Some(ind) = child_indent {
+                let _ = push_indent(&mut self.out, ind);
+            }
+            self.item_header(header, offset, depth - 1, child_indent)?;
+            if let Some(n) = &mut remaining {
+                *n -= 1;
+            }
+        }
+
+        if first {
+            self.out.push_str(match (len.is_none(), indent) {
+                (false, _) => "[]",
+                (true, None) => "[_ ]",
+                (true, Some(_)) => "[_]",
+            });
+        } else {
+            if let Some(ind) = indent {
+                self.out.push('\n');
+                let _ = push_indent(&mut self.out, ind);
+            }
+            self.out.push(']');
+        }
+        Ok(())
+    }
+
+    fn map(
+        &mut self,
+        len: Option<usize>,
+        depth: usize,
+        indent: Option<usize>,
+    ) -> Result<(), Error> {
+        let mut remaining = len;
+        let mut first = true;
+        let mut pending_comment: Option<&'a str> = None;
+        let child_indent = indent.map(|i| i + 1);
+
+        loop {
+            if remaining == Some(0) {
+                break;
+            }
+            let offset = self.decoder.offset();
+            let header = self.decoder.pull()?;
+            if remaining.is_none() && header == Header::Break {
+                break;
+            }
+            if first {
+                match (len.is_none(), indent) {
+                    (false, None) => self.out.push('{'),
+                    (false, Some(_)) => self.out.push_str("{\n"),
+                    (true, None) => self.out.push_str("{_ "),
+                    (true, Some(_)) => self.out.push_str("{_\n"),
+                }
+                first = false;
+            } else if indent.is_some() {
+                self.out.push(',');
+                if let Some(comment) = pending_comment.take() {
+                    push_key_comment(&mut self.out, comment);
+                }
+                self.out.push('\n');
+            } else {
+                self.out.push_str(", ");
+            }
+            if let Some(ind) = child_indent {
+                pending_comment = key_comment(header, self.key_comments);
+                let _ = push_indent(&mut self.out, ind);
+            }
+            self.item_header(header, offset, depth - 1, child_indent)?;
+            self.out.push_str(": ");
+            self.item(depth - 1, child_indent)?;
+            if let Some(n) = &mut remaining {
+                *n -= 1;
+            }
+        }
+
+        if first {
+            self.out.push_str(match (len.is_none(), indent) {
+                (false, _) => "{}",
+                (true, None) => "{_ }",
+                (true, Some(_)) => "{_}",
+            });
+        } else {
+            if let Some(ind) = indent {
+                if let Some(comment) = pending_comment {
+                    push_key_comment(&mut self.out, comment);
+                }
+                self.out.push('\n');
+                let _ = push_indent(&mut self.out, ind);
+            }
+            self.out.push('}');
+        }
+        Ok(())
+    }
+
+    // Renders a definite-length byte string as `h'..'`, reading the body in
+    // fixed-size chunks through the shared scratch buffer.
+    fn hex_segment(&mut self, len: usize) -> Result<(), Error> {
+        self.out.push_str("h'");
+        let mut remaining = len;
+        while remaining > 0 {
+            let n = remaining.min(self.scratch.len());
+            self.decoder.read_exact(&mut self.scratch[..n])?;
+            remaining -= n;
+            let _ = write_hex(&mut self.out, &self.scratch[..n]);
+        }
+        self.out.push('\'');
+        Ok(())
+    }
+
+    // Renders a definite-length text string as an escaped `".."` literal,
+    // reading the body in fixed-size chunks. Characters may straddle the
+    // chunk boundaries; up to three trailing bytes of an incomplete character
+    // carry over to the next chunk.
+    fn text_segment(&mut self, len: usize) -> Result<(), Error> {
+        let offset = self.decoder.offset();
+        self.out.push('"');
+
+        let mut carry = 0usize;
+        let mut remaining = len;
+        while remaining > 0 {
+            let n = remaining.min(self.scratch.len() - carry);
+            self.decoder
+                .read_exact(&mut self.scratch[carry..carry + n])?;
+            remaining -= n;
+            let filled = carry + n;
+
+            match core::str::from_utf8(&self.scratch[..filled]) {
+                Ok(s) => {
+                    let _ = escape_into(&mut self.out, s);
+                    carry = 0;
+                }
+                Err(err) => {
+                    // An incomplete character is only acceptable while more
+                    // body bytes are coming.
+                    if err.error_len().is_some() || remaining == 0 {
+                        return Err(Error::Syntax(offset));
+                    }
+
+                    let valid = err.valid_up_to();
+                    let s = core::str::from_utf8(&self.scratch[..valid])
+                        .expect("prefix is valid UTF-8");
+                    let _ = escape_into(&mut self.out, s);
+                    self.scratch.copy_within(valid..filled, 0);
+                    carry = filled - valid;
                 }
             }
         }
-        Header::Array(len) => match (len, indent) {
-            (Some(0), _) => {
-                out.push_str("[]");
-                Ok(())
-            }
-            (Some(len), None) => {
-                out.push('[');
-                for i in 0..len {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    item(decoder, out, depth - 1, None, key_comments)?;
-                }
-                out.push(']');
-                Ok(())
-            }
-            (Some(len), Some(ind)) => {
-                out.push_str("[\n");
-                for i in 0..len {
-                    if i > 0 {
-                        out.push_str(",\n");
-                    }
-                    push_indent(out, ind + 1);
-                    item(decoder, out, depth - 1, Some(ind + 1), key_comments)?;
-                }
-                out.push('\n');
-                push_indent(out, ind);
-                out.push(']');
-                Ok(())
-            }
-            (None, None) => {
-                out.push_str("[_ ");
-                let mut first = true;
-                loop {
-                    let offset = decoder.offset();
-                    match decoder.pull()? {
-                        Header::Break => {
-                            out.push(']');
-                            return Ok(());
-                        }
-                        header => {
-                            if !first {
-                                out.push_str(", ");
-                            }
-                            first = false;
-                            item_header(
-                                decoder,
-                                header,
-                                out,
-                                offset,
-                                depth - 1,
-                                None,
-                                key_comments,
-                            )?;
-                        }
-                    }
-                }
-            }
-            (None, Some(ind)) => {
-                let mut first = true;
-                loop {
-                    let offset = decoder.offset();
-                    match decoder.pull()? {
-                        Header::Break => {
-                            if first {
-                                out.push_str("[_]");
-                            } else {
-                                out.push('\n');
-                                push_indent(out, ind);
-                                out.push(']');
-                            }
-                            return Ok(());
-                        }
-                        header => {
-                            if first {
-                                out.push_str("[_\n");
-                            } else {
-                                out.push_str(",\n");
-                            }
-                            first = false;
-                            push_indent(out, ind + 1);
-                            item_header(
-                                decoder,
-                                header,
-                                out,
-                                offset,
-                                depth - 1,
-                                Some(ind + 1),
-                                key_comments,
-                            )?;
-                        }
-                    }
-                }
-            }
-        },
 
-        Header::Map(len) => match (len, indent) {
-            (Some(len), None) => {
-                out.push('{');
-                for i in 0..len {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    item(decoder, out, depth - 1, None, key_comments)?;
-                    out.push_str(": ");
-                    item(decoder, out, depth - 1, None, key_comments)?;
-                }
-                out.push('}');
-                Ok(())
-            }
-            (Some(len), Some(ind)) => {
-                if len == 0 {
-                    out.push_str("{}");
-                    return Ok(());
-                }
-                out.push_str("{\n");
-                for i in 0..len {
-                    push_indent(out, ind + 1);
-                    let offset = decoder.offset();
-                    let header = decoder.pull()?;
-                    let comment = key_comment(header, key_comments);
-                    item_header(
-                        decoder,
-                        header,
-                        out,
-                        offset,
-                        depth - 1,
-                        Some(ind + 1),
-                        key_comments,
-                    )?;
-                    out.push_str(": ");
-                    item(decoder, out, depth - 1, Some(ind + 1), key_comments)?;
-                    if i + 1 < len {
-                        out.push(',');
-                    }
-                    if let Some(comment) = comment {
-                        push_key_comment(out, comment);
-                    }
-                    out.push('\n');
-                }
-                push_indent(out, ind);
-                out.push('}');
-                Ok(())
-            }
-            (None, None) => {
-                out.push_str("{_ ");
-                let mut first = true;
-                loop {
-                    let offset = decoder.offset();
-                    match decoder.pull()? {
-                        Header::Break => {
-                            out.push('}');
-                            return Ok(());
-                        }
-                        header => {
-                            if !first {
-                                out.push_str(", ");
-                            }
-                            first = false;
-                            item_header(
-                                decoder,
-                                header,
-                                out,
-                                offset,
-                                depth - 1,
-                                None,
-                                key_comments,
-                            )?;
-                            out.push_str(": ");
-                            let offset = decoder.offset();
-                            match decoder.pull()? {
-                                Header::Break => return Err(Error::Syntax(offset)),
-                                header => {
-                                    item_header(
-                                        decoder,
-                                        header,
-                                        out,
-                                        offset,
-                                        depth - 1,
-                                        None,
-                                        key_comments,
-                                    )?;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            (None, Some(ind)) => {
-                let mut first = true;
-                let mut pending_comment = None;
-                loop {
-                    let offset = decoder.offset();
-                    match decoder.pull()? {
-                        Header::Break => {
-                            if !first {
-                                if let Some(comment) = pending_comment {
-                                    push_key_comment(out, comment);
-                                }
-                                out.push('\n');
-                                push_indent(out, ind);
-                                out.push('}');
-                            } else {
-                                out.push_str("{_}");
-                            }
-                            return Ok(());
-                        }
-                        header => {
-                            if !first {
-                                out.push(',');
-                                if let Some(comment) = pending_comment.take() {
-                                    push_key_comment(out, comment);
-                                }
-                                out.push('\n');
-                            } else {
-                                out.push_str("{_\n");
-                                first = false;
-                            }
-
-                            // Only the comma and comment depend on whether
-                            // another entry follows; write the entry directly.
-                            pending_comment = key_comment(header, key_comments);
-                            push_indent(out, ind + 1);
-                            item_header(
-                                decoder,
-                                header,
-                                out,
-                                offset,
-                                depth - 1,
-                                Some(ind + 1),
-                                key_comments,
-                            )?;
-                            out.push_str(": ");
-                            let offset = decoder.offset();
-                            match decoder.pull()? {
-                                Header::Break => return Err(Error::Syntax(offset)),
-                                header => {
-                                    item_header(
-                                        decoder,
-                                        header,
-                                        out,
-                                        offset,
-                                        depth - 1,
-                                        Some(ind + 1),
-                                        key_comments,
-                                    )?;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
+        self.out.push('"');
+        Ok(())
     }
 }
 
@@ -532,84 +450,22 @@ fn key_comment<'a>(header: Header, key_comments: Option<&'a [(&'a str, i128)]>) 
 
 fn push_key_comment(out: &mut String, name: &str) {
     out.push_str(" # \"");
-    escape_into(out, name);
+    let _ = escape_into(out, name);
     out.push('"');
 }
 
-fn push_hex_byte(out: &mut String, byte: u8) {
+fn write_hex<W: core::fmt::Write>(out: &mut W, bytes: &[u8]) -> core::fmt::Result {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push(char::from(HEX[(byte >> 4) as usize]));
-    out.push(char::from(HEX[(byte & 15) as usize]));
-}
-
-// Renders a definite-length byte string as `h'..'`, reading the body in
-// fixed-size chunks.
-fn hex_segment<R: Read>(
-    decoder: &mut Decoder<R>,
-    out: &mut String,
-    len: usize,
-) -> Result<(), Error> {
-    out.push_str("h'");
-
-    let mut buffer = [0u8; 4096];
-    let mut remaining = len;
-    while remaining > 0 {
-        let n = remaining.min(buffer.len());
-        decoder.read_exact(&mut buffer[..n])?;
-        remaining -= n;
-
-        for b in &buffer[..n] {
-            push_hex_byte(out, *b);
+    let mut buf = [0u8; 64];
+    for chunk in bytes.chunks(32) {
+        for (i, &b) in chunk.iter().enumerate() {
+            buf[i * 2] = HEX[(b >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(b & 15) as usize];
         }
+        out.write_str(
+            core::str::from_utf8(&buf[..chunk.len() * 2]).expect("hex digits are ASCII"),
+        )?;
     }
-
-    out.push('\'');
-    Ok(())
-}
-
-// Renders a definite-length text string as an escaped `".."` literal,
-// reading the body in fixed-size chunks. Characters may straddle the
-// chunk boundaries; up to three trailing bytes of an incomplete character
-// carry over to the next chunk.
-fn text_segment<R: Read>(
-    decoder: &mut Decoder<R>,
-    out: &mut String,
-    len: usize,
-) -> Result<(), Error> {
-    let offset = decoder.offset();
-    out.push('"');
-
-    let mut buffer = [0u8; 4096];
-    let mut carry = 0usize;
-    let mut remaining = len;
-    while remaining > 0 {
-        let n = remaining.min(buffer.len() - carry);
-        decoder.read_exact(&mut buffer[carry..carry + n])?;
-        remaining -= n;
-        let filled = carry + n;
-
-        match core::str::from_utf8(&buffer[..filled]) {
-            Ok(s) => {
-                escape_into(out, s);
-                carry = 0;
-            }
-            Err(err) => {
-                // An incomplete character is only acceptable while more
-                // body bytes are coming.
-                if err.error_len().is_some() || remaining == 0 {
-                    return Err(Error::Syntax(offset));
-                }
-
-                let valid = err.valid_up_to();
-                let s = core::str::from_utf8(&buffer[..valid]).expect("prefix is valid UTF-8");
-                escape_into(out, s);
-                buffer.copy_within(valid..filled, 0);
-                carry = filled - valid;
-            }
-        }
-    }
-
-    out.push('"');
     Ok(())
 }
 
@@ -635,64 +491,117 @@ fn is_invisible(c: char) -> bool {
 // Printable non-ASCII characters (e.g. CJK, emoji) are passed through
 // directly for readability; control and invisible formatting characters
 // use `\uXXXX`.
-pub(crate) fn escape_into(out: &mut String, s: &str) {
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
+pub(crate) fn escape_into<W: core::fmt::Write>(out: &mut W, s: &str) -> core::fmt::Result {
+    if s.bytes()
+        .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+    {
+        return out.write_str(s);
+    }
+
+    let mut start = 0;
+    for (i, c) in s.char_indices() {
+        let escaped = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\u{08}' => "\\b",
+            '\t' => "\\t",
+            '\n' => "\\n",
+            '\u{0c}' => "\\f",
+            '\r' => "\\r",
             _ if c.is_control() || is_invisible(c) => {
+                if start < i {
+                    out.write_str(&s[start..i])?;
+                }
                 let mut units = [0u16; 2];
                 for unit in c.encode_utf16(&mut units) {
-                    let _ = write!(out, "\\u{unit:04x}");
+                    write!(out, "\\u{unit:04x}")?;
                 }
+                start = i + c.len_utf8();
+                continue;
             }
-            _ => out.push(c),
+            _ => continue,
+        };
+        if start < i {
+            out.write_str(&s[start..i])?;
         }
+        out.write_str(escaped)?;
+        start = i + c.len_utf8();
+    }
+    if start < s.len() {
+        out.write_str(&s[start..])?;
+    }
+    Ok(())
+}
+
+struct StackStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).expect("ASCII buffer")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackStr<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let end = self.len + s.len();
+        if end > N {
+            return Err(core::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
     }
 }
 
 // Renders a float as in RFC 8949 Appendix A: always with a decimal point
 // or an exponent, plain decimal for moderate magnitudes and `d.ddde±x`
 // otherwise, and the literals `Infinity`, `-Infinity` and `NaN`.
-pub(crate) fn write_float(out: &mut String, x: f64) {
+pub(crate) fn write_float<W: core::fmt::Write>(out: &mut W, x: f64) -> core::fmt::Result {
     if x.is_nan() {
-        if x.to_bits() == f64::NAN.to_bits() {
-            out.push_str("NaN");
+        return if x.to_bits() == f64::NAN.to_bits() {
+            out.write_str("NaN")
         } else if let Some(bits) = crate::core::f64_to_f16(x) {
-            let _ = write!(out, "float'{bits:04x}'");
+            write!(out, "float'{bits:04x}'")
         } else if let Some(bits) = crate::core::f64_to_f32(x) {
-            let _ = write!(out, "float'{bits:08x}'");
+            write!(out, "float'{bits:08x}'")
         } else {
-            let _ = write!(out, "float'{:016x}'", x.to_bits());
-        }
-        return;
+            write!(out, "float'{:016x}'", x.to_bits())
+        };
     }
     if x.is_infinite() {
-        out.push_str(if x < 0.0 { "-Infinity" } else { "Infinity" });
-        return;
+        return out.write_str(if x < 0.0 { "-Infinity" } else { "Infinity" });
     }
 
-    // The shortest representation that round-trips, as mantissa digits
-    // and a decimal exponent.
-    let shortest = format!("{x:e}");
-    let (mantissa, exp) = shortest.split_once('e').expect("{:e} contains an exponent");
+    // The shortest representation that round-trips, formatted into a stack
+    // buffer as mantissa digits and a decimal exponent.
+    let mut shortest = StackStr::<32>::new();
+    write!(&mut shortest, "{x:e}")?;
+    let (mantissa, exp) = shortest
+        .as_str()
+        .split_once('e')
+        .expect("{:e} contains an exponent");
     let exp: i32 = exp.parse().expect("{:e} has an integer exponent");
 
     if let Some(digits) = mantissa.strip_prefix('-') {
-        out.push('-');
-        write_digits(out, digits, exp);
+        out.write_char('-')?;
+        write_digits(out, digits, exp)
     } else {
-        write_digits(out, mantissa, exp);
+        write_digits(out, mantissa, exp)
     }
 }
 
 // Writes the digits of `mantissa` ("d" or "d.ddd") scaled by `10^exp`.
-fn write_digits(out: &mut String, mantissa: &str, exp: i32) {
+fn write_digits<W: core::fmt::Write>(out: &mut W, mantissa: &str, exp: i32) -> core::fmt::Result {
     let mut digits = mantissa.as_bytes().iter().filter(|b| b.is_ascii_digit());
     let mut next = move || char::from(*digits.next().expect("mantissa has enough digits"));
 
@@ -701,52 +610,56 @@ fn write_digits(out: &mut String, mantissa: &str, exp: i32) {
     if (-6..=20).contains(&exp) {
         if exp < 0 {
             // 0.0000ddd
-            out.push_str("0.");
+            out.write_str("0.")?;
             for _ in exp..-1 {
-                out.push('0');
+                out.write_char('0')?;
             }
             for _ in 0..count {
-                out.push(next());
+                out.write_char(next())?;
             }
         } else {
             // dddd.ddd, zero-padded or split as needed
             for _ in 0..=exp.min(count - 1) {
-                out.push(next());
+                out.write_char(next())?;
             }
             for _ in count..=exp {
-                out.push('0');
+                out.write_char('0')?;
             }
             if count > exp + 1 {
-                out.push('.');
+                out.write_char('.')?;
                 for _ in exp + 1..count {
-                    out.push(next());
+                    out.write_char(next())?;
                 }
             } else {
-                out.push_str(".0");
+                out.write_str(".0")?;
             }
         }
     } else {
         // d.ddde±xx
-        out.push(next());
-        out.push('.');
+        out.write_char(next())?;
+        out.write_char('.')?;
         if count > 1 {
             for _ in 1..count {
-                out.push(next());
+                out.write_char(next())?;
             }
         } else {
-            out.push('0');
+            out.write_char('0')?;
         }
-        let _ = write!(out, "e{}{}", if exp < 0 { '-' } else { '+' }, exp.abs());
+        write!(out, "e{}{}", if exp < 0 { '-' } else { '+' }, exp.abs())?;
     }
+    Ok(())
 }
 
 // Renders the payload of a small bignum tag (2 or 3) as a decimal integer,
 // as in RFC 8949 Appendix A. Very large payloads fall back to explicit
 // tag/bytes notation to avoid CPU-heavy decimal conversion on untrusted input.
-pub(crate) fn write_bignum(out: &mut String, tag_number: u64, payload: &[u8]) {
+pub(crate) fn write_bignum<W: core::fmt::Write>(
+    out: &mut W,
+    tag_number: u64,
+    payload: &[u8],
+) -> core::fmt::Result {
     if payload.len() > BIGNUM_DECIMAL_BYTE_LIMIT {
-        write_tagged_bytes(out, tag_number, payload);
-        return;
+        return write_tagged_bytes(out, tag_number, payload);
     }
 
     let negative = tag_number == tag::BIGNEG;
@@ -764,10 +677,9 @@ pub(crate) fn write_bignum(out: &mut String, tag_number: u64, payload: &[u8]) {
         if carry {
             work.insert(0, 1);
         }
-        out.push('-');
+        out.write_char('-')?;
     } else if work.is_empty() {
-        out.push('0');
-        return;
+        return out.write_char('0');
     }
 
     // Repeated division by ten produces the decimal digits in reverse.
@@ -788,107 +700,31 @@ pub(crate) fn write_bignum(out: &mut String, tag_number: u64, payload: &[u8]) {
     }
 
     for digit in decimal.iter().rev() {
-        out.push(char::from(*digit));
+        out.write_char(char::from(*digit))?;
     }
+    Ok(())
 }
 
-fn write_tagged_bytes(out: &mut String, tag: u64, payload: &[u8]) {
-    let _ = write!(out, "{tag}(h'");
-    for b in payload {
-        push_hex_byte(out, *b);
-    }
-    out.push_str("')");
+fn write_tagged_bytes<W: core::fmt::Write>(
+    out: &mut W,
+    tag: u64,
+    payload: &[u8],
+) -> core::fmt::Result {
+    write!(out, "{tag}(h'")?;
+    write_hex(out, payload)?;
+    out.write_str("')")
 }
 
-// Renders a `Value` in diagnostic notation; backs `Display for Value`.
+// Renders a `Value` in compact (`indent = None`) or indented (`indent = Some(level)`)
+// diagnostic notation; backs `Display` and `Debug` for `Value`.
 //
 // `depth` bounds the nesting like the wire renderer's recursion limit:
 // values built programmatically can nest arbitrarily deep, and erroring
 // out beats exhausting the native stack.
-pub(crate) fn write_value(out: &mut String, value: &Value, depth: usize) -> core::fmt::Result {
-    if depth == 0 {
-        return Err(core::fmt::Error);
-    }
-
-    match value {
-        Value::Integer(x) => {
-            let _ = write!(out, "{}", i128::from(*x));
-        }
-
-        Value::Bytes(x) => {
-            out.push_str("h'");
-            for b in x {
-                push_hex_byte(out, *b);
-            }
-            out.push('\'');
-        }
-
-        Value::Float(x) => write_float(out, *x),
-
-        Value::Text(x) => {
-            out.push('"');
-            escape_into(out, x);
-            out.push('"');
-        }
-
-        Value::Bool(false) => out.push_str("false"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Null => out.push_str("null"),
-        Value::Simple(x) => {
-            let _ = write!(out, "simple({})", x.value());
-        }
-
-        Value::Tag(t @ (tag::BIGPOS | tag::BIGNEG), inner) => match inner.as_ref() {
-            Value::Bytes(payload) => write_bignum(out, *t, payload),
-            inner => {
-                let _ = write!(out, "{t}(");
-                write_value(out, inner, depth - 1)?;
-                out.push(')');
-            }
-        },
-
-        Value::Tag(t, inner) => {
-            let _ = write!(out, "{t}(");
-            write_value(out, inner, depth - 1)?;
-            out.push(')');
-        }
-
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_value(out, item, depth - 1)?;
-            }
-            out.push(']');
-        }
-
-        Value::Map(pairs) => {
-            out.push('{');
-            for (i, (key, val)) in pairs.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                write_value(out, key, depth - 1)?;
-                out.push_str(": ");
-                write_value(out, val, depth - 1)?;
-            }
-            out.push('}');
-        }
-    }
-
-    Ok(())
-}
-
-// Renders a `Value` as indented diagnostic notation; backs `Debug for
-// Value`. Scalars (including bignum tags) render exactly as in the
-// compact form; arrays and maps spread one element per line, indented by
-// two spaces per level. `depth` bounds the nesting as in `write_value`.
-pub(crate) fn write_value_pretty(
-    out: &mut String,
+pub(crate) fn write_value<W: core::fmt::Write>(
+    out: &mut W,
     value: &Value,
-    indent: usize,
+    indent: Option<usize>,
     depth: usize,
 ) -> core::fmt::Result {
     if depth == 0 {
@@ -896,66 +732,99 @@ pub(crate) fn write_value_pretty(
     }
 
     match value {
-        Value::Tag(tag::BIGPOS | tag::BIGNEG, inner)
-            if matches!(inner.as_ref(), Value::Bytes(..)) =>
-        {
-            write_value(out, value, depth)?;
+        Value::Integer(x) => write!(out, "{}", i128::from(*x))?,
+
+        Value::Bytes(x) => {
+            out.write_str("h'")?;
+            write_hex(out, x)?;
+            out.write_char('\'')?;
         }
 
+        Value::Float(x) => write_float(out, *x)?,
+
+        Value::Text(x) => {
+            out.write_char('"')?;
+            escape_into(out, x)?;
+            out.write_char('"')?;
+        }
+
+        Value::Bool(false) => out.write_str("false")?,
+        Value::Bool(true) => out.write_str("true")?,
+        Value::Null => out.write_str("null")?,
+        Value::Simple(x) => write!(out, "simple({})", x.value())?,
+
+        Value::Tag(t @ (tag::BIGPOS | tag::BIGNEG), inner) => match inner.as_ref() {
+            Value::Bytes(payload) => write_bignum(out, *t, payload)?,
+            inner => {
+                write!(out, "{t}(")?;
+                write_value(out, inner, indent, depth - 1)?;
+                out.write_char(')')?;
+            }
+        },
+
         Value::Tag(t, inner) => {
-            let _ = write!(out, "{t}(");
-            write_value_pretty(out, inner, indent, depth - 1)?;
-            out.push(')');
+            write!(out, "{t}(")?;
+            write_value(out, inner, indent, depth - 1)?;
+            out.write_char(')')?;
         }
 
         Value::Array(items) => {
             if items.is_empty() {
-                out.push_str("[]");
-                return Ok(());
+                return out.write_str("[]");
             }
-
-            out.push_str("[\n");
+            let child_indent = indent.map(|i| i + 1);
+            out.write_str(if indent.is_some() { "[\n" } else { "[" })?;
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(",\n");
+                    out.write_str(if indent.is_some() { ",\n" } else { ", " })?;
                 }
-                push_indent(out, indent + 1);
-                write_value_pretty(out, item, indent + 1, depth - 1)?;
+                if let Some(ind) = child_indent {
+                    push_indent(out, ind)?;
+                }
+                write_value(out, item, child_indent, depth - 1)?;
             }
-            out.push('\n');
-            push_indent(out, indent);
-            out.push(']');
+            if let Some(ind) = indent {
+                out.write_char('\n')?;
+                push_indent(out, ind)?;
+            }
+            out.write_char(']')?;
         }
 
         Value::Map(pairs) => {
             if pairs.is_empty() {
-                out.push_str("{}");
-                return Ok(());
+                return out.write_str("{}");
             }
-
-            out.push_str("{\n");
+            let child_indent = indent.map(|i| i + 1);
+            out.write_str(if indent.is_some() { "{\n" } else { "{" })?;
             for (i, (key, val)) in pairs.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(",\n");
+                    out.write_str(if indent.is_some() { ",\n" } else { ", " })?;
                 }
-                push_indent(out, indent + 1);
-                write_value_pretty(out, key, indent + 1, depth - 1)?;
-                out.push_str(": ");
-                write_value_pretty(out, val, indent + 1, depth - 1)?;
+                if let Some(ind) = child_indent {
+                    push_indent(out, ind)?;
+                }
+                write_value(out, key, child_indent, depth - 1)?;
+                out.write_str(": ")?;
+                write_value(out, val, child_indent, depth - 1)?;
             }
-            out.push('\n');
-            push_indent(out, indent);
-            out.push('}');
+            if let Some(ind) = indent {
+                out.write_char('\n')?;
+                push_indent(out, ind)?;
+            }
+            out.write_char('}')?;
         }
-
-        scalar => write_value(out, scalar, depth)?,
     }
 
     Ok(())
 }
 
-fn push_indent(out: &mut String, level: usize) {
-    for _ in 0..level {
-        out.push_str("  ");
+fn push_indent<W: core::fmt::Write>(out: &mut W, level: usize) -> core::fmt::Result {
+    const SPACES: &str = "                                ";
+    let mut bytes = level * 2;
+    while bytes > 0 {
+        let n = bytes.min(SPACES.len());
+        out.write_str(&SPACES[..n])?;
+        bytes -= n;
     }
+    Ok(())
 }

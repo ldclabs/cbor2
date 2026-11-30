@@ -189,30 +189,6 @@ impl<E> SimpleAccess<E> {
 }
 
 #[cfg(feature = "alloc")]
-struct SimpleVariantDeserializer<E>(PhantomData<E>);
-
-#[cfg(feature = "alloc")]
-impl<'de, E: de::Error> de::Deserializer<'de> for SimpleVariantDeserializer<E> {
-    type Error = E;
-
-    #[inline]
-    fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        visitor.visit_str(VALUE)
-    }
-
-    forward_to_deserialize_any! {
-        i8 i16 i32 i64 i128
-        u8 u16 u32 u64 u128
-        bool f32 f64
-        char str string
-        bytes byte_buf
-        option unit unit_struct newtype_struct
-        seq tuple tuple_struct map struct enum
-        identifier ignored_any
-    }
-}
-
-#[cfg(feature = "alloc")]
 struct SimpleValueDeserializer<E>(Simple, PhantomData<E>);
 
 #[cfg(feature = "alloc")]
@@ -265,7 +241,7 @@ impl<'de, E: de::Error> de::EnumAccess<'de> for SimpleAccess<E> {
         self,
         seed: V,
     ) -> Result<(V::Value, Self::Variant), Self::Error> {
-        let variant = seed.deserialize(SimpleVariantDeserializer(PhantomData))?;
+        let variant = seed.deserialize(de::value::StrDeserializer::new(VALUE))?;
         Ok((variant, self))
     }
 }
@@ -308,22 +284,7 @@ impl<'de, E: de::Error> de::VariantAccess<'de> for SimpleAccess<E> {
 
 // The serializer used to extract a simple value number from the internal
 // simple pseudo-variant. Every other input is an error.
-#[derive(Debug)]
-pub(crate) struct NotASimple;
-
-impl core::fmt::Display for NotASimple {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "expected CBOR simple value")
-    }
-}
-
-impl ser::StdError for NotASimple {}
-
-impl ser::Error for NotASimple {
-    fn custom<U: core::fmt::Display>(_msg: U) -> Self {
-        NotASimple
-    }
-}
+crate::ser::define_protocol_error!(NotASimple, "expected CBOR simple value");
 
 pub(crate) struct SimpleValueSerializer;
 

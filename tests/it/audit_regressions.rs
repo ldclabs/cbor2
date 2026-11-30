@@ -663,3 +663,153 @@ fn hex_literals_pair_digits_across_comments_and_reject_dangling_nibbles() {
         assert!(cdn_to_vec(input).is_err(), "{input}");
     }
 }
+
+#[cfg(feature = "derive")]
+#[test]
+fn flattened_struct_honors_declared_field_aliases_and_deny_unknown_maps() {
+    use std::collections::BTreeMap;
+
+    #[derive(Debug, PartialEq, cbor2::Cbor)]
+    struct Claims {
+        #[cbor(key = 1)]
+        #[serde(alias = "issuer")]
+        iss: String,
+        #[serde(flatten)]
+        extra: BTreeMap<String, u8>,
+    }
+
+    let bytes = cdn(r#"{"issuer": "alice", "ext": 2}"#);
+    let expected = Claims {
+        iss: "alice".into(),
+        extra: [("ext".into(), 2)].into(),
+    };
+    assert_eq!(from_slice::<Claims>(&bytes).unwrap(), expected);
+    assert_eq!(
+        cbor2::from_reader::<Claims, _>(bytes.as_slice()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        from_slice::<Value>(&bytes)
+            .unwrap()
+            .deserialized::<Claims>()
+            .unwrap(),
+        expected
+    );
+
+    #[derive(Debug, PartialEq, cbor2::Cbor)]
+    #[serde(deny_unknown_fields)]
+    struct StrictMap {
+        #[cbor(key = 1)]
+        id: u8,
+        #[serde(flatten)]
+        extra: BTreeMap<String, u8>,
+    }
+
+    let strict = StrictMap {
+        id: 1,
+        extra: [("x".into(), 2)].into(),
+    };
+    let encoded = cbor2::to_vec(&strict).unwrap();
+    assert_eq!(from_slice::<StrictMap>(&encoded).unwrap(), strict);
+    assert_eq!(
+        cbor2::from_reader::<StrictMap, _>(encoded.as_slice()).unwrap(),
+        strict
+    );
+}
+
+#[test]
+fn cdn_base64_rejects_nonzero_trailing_bits() {
+    for good in ["b64'AA=='", "b64'AA'", "b64'AAA='", "b64'AAA'"] {
+        assert!(cdn_to_vec(good).is_ok(), "{good}");
+    }
+    for bad in ["b64'AB=='", "b64'AB'", "b64'AAB='", "b64'AAB'"] {
+        assert!(cdn_to_vec(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn value_marked_struct_map_access_rejects_invalid_call_order() {
+    struct ValueBeforeKey;
+    impl<'de> serde::Deserialize<'de> for ValueBeforeKey {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = ValueBeforeKey;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a map")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<ValueBeforeKey, A::Error> {
+                    let _: u8 = map.next_value()?;
+                    Ok(ValueBeforeKey)
+                }
+            }
+            deserializer.deserialize_struct("@@CBOR@@@@a=1@@T", &["a"], V)
+        }
+    }
+
+    struct DoubleKey;
+    impl<'de> serde::Deserialize<'de> for DoubleKey {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> serde::de::Visitor<'de> for V {
+                type Value = DoubleKey;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a map")
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<DoubleKey, A::Error> {
+                    let _ = map.next_key::<String>()?;
+                    let _ = map.next_key::<String>()?;
+                    Ok(DoubleKey)
+                }
+            }
+            deserializer.deserialize_struct("@@CBOR@@@@a=1@@T", &["a"], V)
+        }
+    }
+
+    let value = Value::Map(vec![(1.into(), 2.into())]);
+    assert!(value.deserialized::<ValueBeforeKey>().is_err());
+    assert!(value.deserialized::<DoubleKey>().is_err());
+}
+
+#[test]
+fn raw_value_depth_boundary_matches_validate_slice() {
+    let mut ok_bytes = vec![0x81u8; cbor2::de::DEFAULT_RECURSION_LIMIT - 1];
+    ok_bytes.push(0x01);
+    assert!(cbor2::validate_slice(&ok_bytes).is_ok());
+    let raw: cbor2::RawValue = from_slice(&ok_bytes).unwrap();
+    assert_eq!(raw.as_bytes(), ok_bytes.as_slice());
+    assert!(!raw.to_string().is_empty());
+
+    let mut deep_bytes = vec![0x81u8; cbor2::de::DEFAULT_RECURSION_LIMIT];
+    deep_bytes.push(0x01);
+    assert!(cbor2::validate_slice(&deep_bytes).is_err());
+    assert!(from_slice::<cbor2::RawValue>(&deep_bytes).is_err());
+}
+
+#[test]
+fn from_slice_borrows_bytes_through_deserialize_any() {
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(untagged)]
+    enum BorrowedAny<'a> {
+        #[serde(borrow, with = "serde_bytes")]
+        Bytes(&'a [u8]),
+        #[serde(borrow)]
+        Text(&'a str),
+    }
+
+    let bytes = hex::decode("44deadbeef").unwrap();
+    let decoded: BorrowedAny<'_> = from_slice(&bytes).unwrap();
+    match decoded {
+        BorrowedAny::Bytes(slice) => {
+            assert_eq!(slice, &[0xde, 0xad, 0xbe, 0xef]);
+            assert_eq!(slice.as_ptr(), bytes[1..].as_ptr());
+        }
+        other => panic!("expected borrowed bytes, got {other:?}"),
+    }
+}

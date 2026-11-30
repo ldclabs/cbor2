@@ -86,6 +86,7 @@ fn deserialize_fields(
         .attrs
         .push(syn::parse_quote!(#[serde(rename = #type_name)]));
     let mut extension_names = Vec::new();
+    let mut declared_aliases = Vec::new();
     for (field, info) in shadow_fields.fields.iter_mut().zip(fields) {
         if info.attrs.flatten.is_some() && info.attrs.skip.is_none() {
             // On input the runtime groups unmatched entries under the
@@ -110,15 +111,37 @@ fn deserialize_fields(
             if !info.attrs.skip_deserializing {
                 extension_names.push(name);
             }
+        } else if info.attrs.skip.is_none() && !info.attrs.skip_deserializing {
+            for alias in &info.attrs.aliases {
+                if !declared_aliases.contains(alias) {
+                    declared_aliases.push(alias.clone());
+                }
+            }
         }
     }
+    let deserializer = if !declared_aliases.is_empty() && cfg!(feature = "runtime-1-2-1") {
+        quote! {
+            ::#runtime::__private::flatten_deserializer_with_aliases(
+                deserializer,
+                <Self as ::#runtime::Cbor>::KEYS,
+                &[#(#extension_names),*],
+                &[#(#declared_aliases),*],
+                #deny_unknown,
+            )
+        }
+    } else {
+        quote! {
+            ::#runtime::__private::flatten_deserializer(
+                deserializer,
+                <Self as ::#runtime::Cbor>::KEYS,
+                &[#(#extension_names),*],
+                #deny_unknown,
+            )
+        }
+    };
     (
         quote!(#fields_shadow),
-        quote! {
-            #fields_ident::deserialize(::#runtime::__private::flatten_deserializer(
-                deserializer, <Self as ::#runtime::Cbor>::KEYS, &[#(#extension_names),*], #deny_unknown,
-            ))
-        },
+        quote!(#fields_ident::deserialize(#deserializer)),
     )
 }
 

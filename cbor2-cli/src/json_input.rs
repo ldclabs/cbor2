@@ -25,8 +25,8 @@ pub(super) fn encode(
         let mut start = 0;
         while let Some(Ok(value)) = values.next() {
             let end = values.byte_offset();
-            if end == block.len()
-                && !matches!(value, Value::Array(_) | Value::Map(_) | Value::Text(_))
+            if !matches!(value, Value::Array(_) | Value::Map(_) | Value::Text(_))
+                && (end == block.len() || !b" \r\n\t\"[]{},:".contains(&block[end]))
             {
                 break; // A scalar needs a delimiter or EOF.
             }

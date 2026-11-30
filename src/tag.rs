@@ -414,22 +414,7 @@ impl<'de, D: de::Deserializer<'de>> de::SeqAccess<'de> for TagAccess<D> {
 
 // The serializer used to extract a tag number from the first field of the
 // tag pseudo-variant. Every other input is an error.
-#[derive(Debug)]
-pub(crate) struct NotATag;
-
-impl core::fmt::Display for NotATag {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "expected tag")
-    }
-}
-
-impl ser::StdError for NotATag {}
-
-impl ser::Error for NotATag {
-    fn custom<U: core::fmt::Display>(_msg: U) -> Self {
-        NotATag
-    }
-}
+crate::ser::define_protocol_error!(NotATag, "expected tag");
 
 pub(crate) struct TagNumberSerializer;
 

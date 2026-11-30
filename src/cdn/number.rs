@@ -2,18 +2,20 @@ use alloc::{format, vec::Vec};
 
 use crate::de::Error;
 
+use super::applications::HEX_TABLE;
 use super::types::Atom;
 
-pub(super) fn is_app_char_any(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '-'
+pub(super) fn is_app_byte_any(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
 }
 
 pub(super) fn is_tag_uint(s: &str) -> bool {
-    if s == "0" {
-        return true;
+    let bytes = s.as_bytes();
+    match bytes {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
     }
-    let mut chars = s.chars();
-    matches!(chars.next(), Some('1'..='9')) && chars.all(|ch| ch.is_ascii_digit())
 }
 
 pub(super) fn strip_sign(s: &str) -> (bool, &str) {
@@ -51,51 +53,109 @@ pub(super) fn parse_integer(
         });
     }
 
-    let mut magnitude = Vec::new();
-    if matches!(base, 2 | 8 | 16) {
+    let raw = digits.as_bytes();
+    let mut magnitude = if base == 16 {
+        let mut bytes = Vec::with_capacity(raw.len().div_ceil(2));
+        let mut i = 0;
+        if raw.len() & 1 == 1 {
+            let hi = HEX_TABLE[raw[0] as usize];
+            if hi >= 16 {
+                return Err(Error::Syntax(offset));
+            }
+            bytes.push(hi);
+            i = 1;
+        }
+        while i < raw.len() {
+            let hi = HEX_TABLE[raw[i] as usize];
+            let lo = HEX_TABLE[raw[i + 1] as usize];
+            if (hi | lo) >= 16 {
+                return Err(Error::Syntax(offset));
+            }
+            bytes.push((hi << 4) | lo);
+            i += 2;
+        }
+        bytes
+    } else if matches!(base, 2 | 8) {
         let width = base.trailing_zeros();
+        let limit = base as u8;
+        let mut bytes = Vec::with_capacity((raw.len() * width as usize).div_ceil(8));
         let mut bits = 0;
         let mut acc = 0u16;
-        for ch in digits.chars().rev() {
-            let digit = ch.to_digit(base).ok_or(Error::Syntax(offset))? as u16;
-            acc |= digit << bits;
+        for &b in raw.iter().rev() {
+            let digit = b.wrapping_sub(b'0');
+            if digit >= limit {
+                return Err(Error::Syntax(offset));
+            }
+            acc |= u16::from(digit) << bits;
             bits += width;
             if bits >= 8 {
-                magnitude.push(acc as u8);
+                bytes.push(acc as u8);
                 acc >>= 8;
                 bits -= 8;
             }
         }
         if acc != 0 {
-            magnitude.push(acc as u8);
+            bytes.push(acc as u8);
         }
-        magnitude.reverse();
+        bytes.reverse();
+        bytes
     } else {
-        // Base-2^32 limbs, nine decimal digits at a time. No front insertion.
-        let mut limbs = Vec::<u32>::new();
+        // Base-2^64 limbs, nineteen decimal digits at a time (10^19 < 2^64).
+        const BASE19: u128 = 10_000_000_000_000_000_000;
+        let mut limbs = Vec::<u64>::with_capacity(raw.len() / 19 + 2);
         let mut pos = 0;
-        let first = match digits.len() % 9 {
-            0 => 9,
+        let first = match raw.len() % 19 {
+            0 => 19,
             n => n,
         };
-        while pos < digits.len() {
-            let len = if pos == 0 { first } else { 9 };
-            let chunk = digits.get(pos..pos + len).ok_or(Error::Syntax(offset))?;
-            let mut carry = u64::from(chunk.parse::<u32>().map_err(|_| Error::Syntax(offset))?);
+        while pos < raw.len() {
+            let len = if pos == 0 { first } else { 19 };
+            let mut carry = 0u128;
+            for &b in &raw[pos..pos + len] {
+                let digit = b.wrapping_sub(b'0');
+                if digit >= 10 {
+                    return Err(Error::Syntax(offset));
+                }
+                carry = carry * 10 + u128::from(digit);
+            }
             for limb in &mut limbs {
-                let value = u64::from(*limb) * 1_000_000_000 + carry;
-                *limb = value as u32;
-                carry = value >> 32;
+                let value = u128::from(*limb) * BASE19 + carry;
+                *limb = value as u64;
+                carry = value >> 64;
             }
             if carry != 0 {
-                limbs.push(carry as u32);
+                limbs.push(carry as u64);
             }
             pos += len;
         }
-        for limb in limbs.into_iter().rev() {
-            magnitude.extend_from_slice(&limb.to_be_bytes());
+        if negative {
+            for limb in &mut limbs {
+                let (next, borrow) = limb.overflowing_sub(1);
+                *limb = next;
+                if !borrow {
+                    break;
+                }
+            }
+            while limbs.last() == Some(&0) {
+                limbs.pop();
+            }
         }
-    }
+        let mut bytes = Vec::with_capacity(limbs.len() * 8);
+        let mut iter = limbs.into_iter().rev();
+        if let Some(top) = iter.next() {
+            let top_bytes = top.to_be_bytes();
+            let skip = (top.leading_zeros() / 8) as usize;
+            bytes.extend_from_slice(&top_bytes[skip..]);
+            for limb in iter {
+                bytes.extend_from_slice(&limb.to_be_bytes());
+            }
+        }
+        return Ok(Atom::Bignum {
+            negative,
+            argument: bytes,
+        });
+    };
+
     if negative {
         for byte in magnitude.iter_mut().rev() {
             let (next, borrow) = byte.overflowing_sub(1);
@@ -109,7 +169,9 @@ pub(super) fn parse_integer(
         .iter()
         .position(|&b| b != 0)
         .unwrap_or(magnitude.len());
-    magnitude.drain(..first);
+    if first > 0 {
+        magnitude.drain(..first);
+    }
     Ok(Atom::Bignum {
         negative,
         argument: magnitude,

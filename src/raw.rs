@@ -12,6 +12,86 @@ pub(crate) const NAME: &str = "@@RAW@@";
 
 pub(crate) const BORROWED_NAME: &str = "@@RAW_BORROWED@@";
 
+const VALIDATED: &str = "@@RAW_VALIDATED@@";
+
+// Delivers an already-validated CBOR item directly to `RawValue`'s visitor so
+// `cbor2`'s own deserializers do not re-validate bytes they just captured.
+pub(crate) struct ValidatedRawAccess<E>(Option<Vec<u8>>, core::marker::PhantomData<E>);
+
+impl<E> ValidatedRawAccess<E> {
+    #[inline]
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self(Some(bytes), core::marker::PhantomData)
+    }
+}
+
+impl<'de, E: de::Error> de::EnumAccess<'de> for ValidatedRawAccess<E> {
+    type Error = E;
+    type Variant = Self;
+
+    #[inline]
+    fn variant_seed<V: de::DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, Self::Variant), Self::Error> {
+        let variant = seed.deserialize(de::value::StrDeserializer::new(VALIDATED))?;
+        Ok((variant, self))
+    }
+}
+
+struct OwnedBytesDeserializer<E>(Vec<u8>, core::marker::PhantomData<E>);
+
+impl<'de, E: de::Error> de::Deserializer<'de> for OwnedBytesDeserializer<E> {
+    type Error = E;
+
+    #[inline]
+    fn deserialize_any<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_byte_buf(self.0)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct
+        map struct enum identifier ignored_any
+    }
+}
+
+impl<'de, E: de::Error> de::VariantAccess<'de> for ValidatedRawAccess<E> {
+    type Error = E;
+
+    fn unit_variant(self) -> Result<(), Self::Error> {
+        Err(de::Error::custom("expected raw CBOR item"))
+    }
+
+    #[inline]
+    fn newtype_variant_seed<U: de::DeserializeSeed<'de>>(
+        mut self,
+        seed: U,
+    ) -> Result<U::Value, Self::Error> {
+        let bytes = self
+            .0
+            .take()
+            .ok_or_else(|| de::Error::custom("expected raw CBOR item"))?;
+        seed.deserialize(OwnedBytesDeserializer(bytes, core::marker::PhantomData))
+    }
+
+    fn tuple_variant<V: de::Visitor<'de>>(
+        self,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(de::Error::custom("expected raw CBOR item"))
+    }
+
+    fn struct_variant<V: de::Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        Err(de::Error::custom("expected raw CBOR item"))
+    }
+}
+
 // Only used internally with the borrowing cbor2 source. Its capture path
 // validates structure and UTF-8 before handing out the exact source range.
 pub(crate) struct RawSlice<'a>(pub(crate) &'a [u8]);
@@ -271,6 +351,69 @@ impl<'de> de::Deserialize<'de> for RawValue {
                 let bytes: Vec<u8> = de::Deserialize::deserialize(deserializer)?;
                 RawValue::new(bytes).map_err(de::Error::custom)
             }
+
+            #[inline]
+            fn visit_enum<A: de::EnumAccess<'de>>(self, acc: A) -> Result<Self::Value, A::Error> {
+                use de::VariantAccess as _;
+
+                struct Tag;
+                impl<'de> de::DeserializeSeed<'de> for Tag {
+                    type Value = ();
+                    fn deserialize<D: de::Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<(), D::Error> {
+                        struct V;
+                        impl de::Visitor<'_> for V {
+                            type Value = ();
+                            fn expecting(
+                                &self,
+                                f: &mut core::fmt::Formatter<'_>,
+                            ) -> core::fmt::Result {
+                                f.write_str("a validated raw CBOR item")
+                            }
+                            fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+                                if v == VALIDATED {
+                                    Ok(())
+                                } else {
+                                    Err(de::Error::unknown_variant(v, &[VALIDATED]))
+                                }
+                            }
+                        }
+                        deserializer.deserialize_identifier(V)
+                    }
+                }
+
+                struct Bytes;
+                impl<'de> de::DeserializeSeed<'de> for Bytes {
+                    type Value = Vec<u8>;
+                    fn deserialize<D: de::Deserializer<'de>>(
+                        self,
+                        deserializer: D,
+                    ) -> Result<Vec<u8>, D::Error> {
+                        struct V;
+                        impl de::Visitor<'_> for V {
+                            type Value = Vec<u8>;
+                            fn expecting(
+                                &self,
+                                f: &mut core::fmt::Formatter<'_>,
+                            ) -> core::fmt::Result {
+                                f.write_str("raw CBOR bytes")
+                            }
+                            fn visit_byte_buf<E: de::Error>(
+                                self,
+                                v: Vec<u8>,
+                            ) -> Result<Vec<u8>, E> {
+                                Ok(v)
+                            }
+                        }
+                        deserializer.deserialize_byte_buf(V)
+                    }
+                }
+
+                let ((), access) = acc.variant_seed(Tag)?;
+                access.newtype_variant_seed(Bytes).map(RawValue)
+            }
         }
 
         deserializer.deserialize_newtype_struct(NAME, Visitor)
@@ -280,22 +423,7 @@ impl<'de> de::Deserialize<'de> for RawValue {
 // `RawValue::serialize` wraps its bytes behind the `NAME` marker; this
 // serializer takes them back out, like `tag::TagNumberSerializer`. Every
 // other input is an error.
-#[derive(Debug)]
-pub(crate) struct NotRawBytes;
-
-impl core::fmt::Display for NotRawBytes {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "expected raw bytes")
-    }
-}
-
-impl ser::StdError for NotRawBytes {}
-
-impl ser::Error for NotRawBytes {
-    fn custom<U: core::fmt::Display>(_msg: U) -> Self {
-        NotRawBytes
-    }
-}
+crate::ser::define_protocol_error!(NotRawBytes, "expected raw bytes");
 
 pub(crate) struct RawBytesSerializer<F> {
     pub(crate) write: F,

@@ -2,7 +2,6 @@
 
 #[cfg(feature = "alloc")]
 use alloc::{
-    format,
     string::{String, ToString},
     vec::Vec,
 };
@@ -185,19 +184,6 @@ const PRIMITIVE_BIGNUM_BYTE_LIMIT: usize = 4096;
 #[cfg(feature = "alloc")]
 pub(crate) const INT_KEY_PLACEHOLDER: &str = "@@KEY@@";
 
-// A `core::fmt::Write` adapter over the scratch buffer; everything written
-// through it is valid UTF-8 by construction.
-#[cfg(feature = "alloc")]
-struct FmtBuf<'a>(&'a mut Vec<u8>);
-
-#[cfg(feature = "alloc")]
-impl core::fmt::Write for FmtBuf<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.extend_from_slice(s.as_bytes());
-        Ok(())
-    }
-}
-
 #[cfg(feature = "alloc")]
 mod sealed {
     pub trait Sealed {}
@@ -271,9 +257,44 @@ pub trait BorrowSource<'de>: Source {
     }
 }
 
+#[cfg(feature = "alloc")]
+struct CaptureReader<R> {
+    inner: R,
+    // When active, a byte-exact copy of everything read from the wire.
+    record: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "alloc")]
+impl<R: Read> Read for CaptureReader<R> {
+    #[inline]
+    fn read_exact(&mut self, data: &mut [u8]) -> Result<(), crate::io::Error> {
+        self.inner.read_exact(data)?;
+        if let Some(record) = &mut self.record {
+            record.extend_from_slice(data);
+        }
+        Ok(())
+    }
+}
+
 /// A [`Source`] over any [`Read`]; always copies string bodies.
 #[cfg(feature = "alloc")]
-pub struct ReaderSource<R>(Decoder<R>);
+pub struct ReaderSource<R> {
+    decoder: Decoder<CaptureReader<R>>,
+    last_header: ([u8; 9], u8),
+}
+
+#[cfg(feature = "alloc")]
+impl<R: Read> ReaderSource<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            decoder: Decoder::from(CaptureReader {
+                inner: reader,
+                record: None,
+            }),
+            last_header: ([0; 9], 0),
+        }
+    }
+}
 
 #[cfg(feature = "alloc")]
 impl<R> sealed::Sealed for ReaderSource<R> {}
@@ -282,17 +303,17 @@ impl<R> sealed::Sealed for ReaderSource<R> {}
 impl<R: Read> Source for ReaderSource<R> {
     #[inline]
     fn pull(&mut self) -> Result<Header, crate::core::Error> {
-        self.0.pull()
+        self.decoder.pull_with_raw(&mut self.last_header)
     }
 
     #[inline]
     fn push(&mut self, header: Header) {
-        self.0.push(header);
+        self.decoder.push(header);
     }
 
     #[inline]
     fn offset(&self) -> usize {
-        self.0.offset()
+        self.decoder.offset()
     }
 
     #[inline]
@@ -301,7 +322,7 @@ impl<R: Read> Source for ReaderSource<R> {
         len: Option<usize>,
         out: &mut Vec<u8>,
     ) -> Result<(), crate::core::Error> {
-        self.0.bytes_body(len, out)
+        self.decoder.bytes_body(len, out)
     }
 
     #[inline]
@@ -310,22 +331,32 @@ impl<R: Read> Source for ReaderSource<R> {
         len: Option<usize>,
         out: &mut String,
     ) -> Result<(), crate::core::Error> {
-        self.0.text_body(len, out)
+        self.decoder.text_body(len, out)
     }
 
     #[inline]
     fn read_exact(&mut self, data: &mut [u8]) -> Result<(), Error> {
-        self.0.read_exact(data).map_err(Error::Io)
+        self.decoder.read_exact(data).map_err(Error::Io)
     }
 
     #[inline]
     fn skip_item(&mut self, recurse: usize) -> Result<(), Error> {
         let mut scratch = [0u8; SKIP_CHUNK];
-        validate_item::<_, true>(&mut self.0, recurse, &mut scratch)
+        validate_item::<_, true>(&mut ReaderScan(&mut self.decoder, &mut scratch), recurse)
     }
 
     fn capture(&mut self, recurse: usize) -> Result<Vec<u8>, Error> {
-        capture_item(&mut self.0, recurse)
+        let mut record = Vec::new();
+        if self.decoder.has_pushback() {
+            let (raw, raw_len) = &self.last_header;
+            record.extend_from_slice(&raw[..*raw_len as usize]);
+        }
+        self.decoder.reader_mut().record = Some(record);
+        let mut scratch = [0u8; SKIP_CHUNK];
+        let result =
+            validate_item::<_, true>(&mut ReaderScan(&mut self.decoder, &mut scratch), recurse);
+        let bytes = self.decoder.reader_mut().record.take().unwrap_or_default();
+        result.map(|()| bytes)
     }
 }
 
@@ -437,12 +468,12 @@ impl Source for SliceSource<'_> {
 
     #[inline]
     fn skip_item(&mut self, recurse: usize) -> Result<(), Error> {
-        validate_item_slice::<true>(&mut self.0, recurse)
+        validate_item::<_, true>(&mut self.0, recurse)
     }
 
     fn capture(&mut self, recurse: usize) -> Result<Vec<u8>, Error> {
         let start = self.0.offset();
-        validate_item_slice::<true>(&mut self.0, recurse)?;
+        validate_item::<_, true>(&mut self.0, recurse)?;
         Ok(self.1[start..self.0.offset()].to_vec())
     }
 }
@@ -456,22 +487,10 @@ impl<'de> BorrowSource<'de> for SliceSource<'de> {
     fn borrow_item(&mut self, recurse: usize) -> Option<Result<&'de [u8], Error>> {
         let start = self.0.offset();
         Some(
-            validate_item_slice::<true>(&mut self.0, recurse)
+            validate_item::<_, true>(&mut self.0, recurse)
                 .map(|()| &self.1[start..self.0.offset()]),
         )
     }
-}
-
-// Captures one well-formed item's wire bytes from a decoder; used by
-// `RawValue` through the reader source (the slice source captures through
-// its copy-free skip instead).
-#[cfg(feature = "alloc")]
-fn capture_item<R: Read>(decoder: &mut Decoder<R>, recurse: usize) -> Result<Vec<u8>, Error> {
-    let mut scratch = [0u8; SKIP_CHUNK];
-    decoder.start_recording();
-    let result = validate_item::<_, true>(decoder, recurse, &mut scratch);
-    let bytes = decoder.take_recording();
-    result.map(|()| bytes)
 }
 
 /// A serde deserializer that reads CBOR from a [`Source`].
@@ -510,7 +529,7 @@ impl<R: Read> Deserializer<ReaderSource<R>> {
     /// of stack exhaustion.
     pub fn with_recursion_limit(reader: R, limit: usize) -> Self {
         Self {
-            source: ReaderSource(reader.into()),
+            source: ReaderSource::new(reader),
             scratch: Vec::new(),
             recurse: limit,
             preserve_simple: false,
@@ -712,6 +731,7 @@ impl<S: Source> Deserializer<S> {
         Ok(value)
     }
 
+    #[inline]
     fn float(&mut self) -> Result<f64, Error> {
         if let Some(result) = self.source.float() {
             return result;
@@ -733,6 +753,7 @@ impl<S: Source> Deserializer<S> {
         })
     }
 
+    #[inline]
     fn unsigned_u64(&mut self) -> Result<u64, Error> {
         if let Some(res) = self.source.integer() {
             let (negative, value) = res?;
@@ -773,15 +794,14 @@ impl<S: Source> Deserializer<S> {
         })
     }
 
+    #[inline]
     fn signed_i64(&mut self) -> Result<i64, Error> {
         if let Some(res) = self.source.integer() {
             let (negative, value) = res?;
             return match negative {
                 false => i64::try_from(value).map_err(|_| de::Error::custom("integer too large")),
-                true => {
-                    let value = -1 - i128::from(value);
-                    i64::try_from(value).map_err(|_| de::Error::custom("integer too large"))
-                }
+                true if value <= i64::MAX as u64 => Ok((value as i64) ^ !0),
+                true => Err(de::Error::custom("integer too large")),
             };
         }
 
@@ -789,10 +809,8 @@ impl<S: Source> Deserializer<S> {
             Header::Positive(x) => {
                 i64::try_from(x).map_err(|_| de::Error::custom("integer too large"))
             }
-            Header::Negative(x) => {
-                let value = -1 - i128::from(x);
-                i64::try_from(value).map_err(|_| de::Error::custom("integer too large"))
-            }
+            Header::Negative(x) if x <= i64::MAX as u64 => Ok((x as i64) ^ !0),
+            Header::Negative(..) => Err(de::Error::custom("integer too large")),
             Header::Tag(tag::BIGPOS) => {
                 let raw = me.bounded_bignum("integer too large")?;
                 i64::try_from(raw).map_err(|_| de::Error::custom("integer too large"))
@@ -896,10 +914,10 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
         if let Some(res) = self.source.bool() {
             return visitor.visit_bool(res?);
         }
-        self.with_header(false, |_, header, offset| match header {
+        self.with_header(false, |_, header, _| match header {
             Header::Simple(simple::FALSE) => visitor.visit_bool(false),
             Header::Simple(simple::TRUE) => visitor.visit_bool(true),
-            _ => Err(Error::semantic(offset, "expected bool")),
+            header => Err(header.expected("bool")),
         })
     }
 
@@ -917,38 +935,47 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
         visitor.visit_f64(self.float()?)
     }
 
+    #[inline]
     fn deserialize_i8<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         self.deserialize_i64(visitor)
     }
 
+    #[inline]
     fn deserialize_i16<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         self.deserialize_i64(visitor)
     }
 
+    #[inline]
     fn deserialize_i32<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         self.deserialize_i64(visitor)
     }
 
+    #[inline]
     fn deserialize_i64<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         visitor.visit_i64(self.signed_i64()?)
     }
 
+    #[inline]
     fn deserialize_i128<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         visitor.visit_i128(self.signed()?)
     }
 
+    #[inline]
     fn deserialize_u8<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         self.deserialize_u64(visitor)
     }
 
+    #[inline]
     fn deserialize_u16<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         self.deserialize_u64(visitor)
     }
 
+    #[inline]
     fn deserialize_u32<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         self.deserialize_u64(visitor)
     }
 
+    #[inline]
     fn deserialize_u64<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         visitor.visit_u64(self.unsigned_u64()?)
     }
@@ -1107,23 +1134,13 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
             // other identifier position they take a placeholder form
             // that matches no field, so they are simply unknown.
             Header::Positive(x) => {
-                use core::fmt::Write as _;
-
-                me.scratch.clear();
-                let _ = write!(FmtBuf(&mut me.scratch), "{INT_KEY_PLACEHOLDER}{x}");
-                visitor.visit_str(core::str::from_utf8(&me.scratch).expect("decimal"))
+                let mut buf = [0u8; 32];
+                visitor.visit_str(crate::ser::format_int_key(i128::from(x), &mut buf))
             }
 
             Header::Negative(x) => {
-                use core::fmt::Write as _;
-
-                me.scratch.clear();
-                let _ = write!(
-                    FmtBuf(&mut me.scratch),
-                    "{INT_KEY_PLACEHOLDER}{}",
-                    -1 - i128::from(x)
-                );
-                visitor.visit_str(core::str::from_utf8(&me.scratch).expect("decimal"))
+                let mut buf = [0u8; 32];
+                visitor.visit_str(crate::ser::format_int_key(-1 - i128::from(x), &mut buf))
             }
 
             header => Err(header.expected("str, bytes or an integer")),
@@ -1175,8 +1192,12 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         // A `RawValue` captures the next item's bytes without decoding.
+        // Cap the remaining budget so every captured item also satisfies
+        // `RawValue::new` / `validate_slice` without a second validation pass.
         if name == crate::raw::NAME {
-            return visitor.visit_byte_buf(self.capture_item()?);
+            let limit = self.recurse.min(DEFAULT_RECURSION_LIMIT - 1);
+            let bytes = self.source.capture(limit)?;
+            return visitor.visit_enum(crate::raw::ValidatedRawAccess::new(bytes));
         }
         if name == crate::flatten::fields::RAW_ITEM {
             return match self.source.borrow_item(self.recurse) {
@@ -1368,13 +1389,16 @@ impl<'de, S: BorrowSource<'de>> Deserializer<S> {
         visitor.visit_bytes(&self.scratch)
     }
 
-    // Visits a byte string body as an owned buffer.
+    // Visits a byte string body as an owned buffer, borrowing when possible.
     #[inline]
     fn visit_byte_buf<V: de::Visitor<'de>>(
         &mut self,
         len: Option<usize>,
         visitor: V,
     ) -> Result<V::Value, Error> {
+        if let Some(res) = len.and_then(|len| self.source.borrow_body(len)) {
+            return visitor.visit_borrowed_bytes(res?);
+        }
         let mut buffer = Vec::new();
         self.source.bytes_body(len, &mut buffer)?;
         visitor.visit_byte_buf(buffer)
@@ -1386,11 +1410,27 @@ impl<'de, S: BorrowSource<'de>> Deserializer<S> {
         remaining: Option<usize>,
         visitor: V,
     ) -> Result<V::Value, Error> {
-        self.recurse(|me| {
-            let mut access = Access { de: me, remaining };
-            let value = visitor.visit_seq(&mut access)?;
-            access.finish()?;
-            Ok(value)
+        self.recurse(|me| match remaining {
+            Some(remaining) => {
+                let mut access = DefiniteSeqAccess { de: me, remaining };
+                let value = visitor.visit_seq(&mut access)?;
+                if access.remaining != 0 {
+                    return Err(Error::semantic(
+                        access.de.offset(),
+                        "unconsumed container elements",
+                    ));
+                }
+                Ok(value)
+            }
+            None => {
+                let mut access = Access {
+                    de: me,
+                    remaining: None,
+                };
+                let value = visitor.visit_seq(&mut access)?;
+                access.finish()?;
+                Ok(value)
+            }
         })
     }
 
@@ -1406,6 +1446,7 @@ impl<'de, S: BorrowSource<'de>> Deserializer<S> {
                 base: Access { de: me, remaining },
                 pending_value: false,
                 keys,
+                key_cursor: keys,
             };
             let value = visitor.visit_map(&mut access)?;
             if access.pending_value {
@@ -1417,6 +1458,32 @@ impl<'de, S: BorrowSource<'de>> Deserializer<S> {
             access.base.finish()?;
             Ok(value)
         })
+    }
+}
+
+#[cfg(feature = "alloc")]
+struct DefiniteSeqAccess<'a, S> {
+    de: &'a mut Deserializer<S>,
+    remaining: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl<'de, S: BorrowSource<'de>> de::SeqAccess<'de> for DefiniteSeqAccess<'_, S> {
+    type Error = Error;
+    #[inline]
+    fn next_element_seed<U: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: U,
+    ) -> Result<Option<U::Value>, Error> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        self.remaining -= 1;
+        seed.deserialize(&mut *self.de).map(Some)
+    }
+    #[inline]
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.remaining)
     }
 }
 
@@ -1444,6 +1511,7 @@ struct ObjectAccess<'a, S> {
     base: Access<'a, S>,
     pending_value: bool,
     keys: &'static str,
+    key_cursor: &'static str,
 }
 
 #[cfg(feature = "alloc")]
@@ -1464,6 +1532,25 @@ impl<'de, S: BorrowSource<'de>> de::MapAccess<'de> for ObjectAccess<'_, S> {
         if self.keys.is_empty() {
             return seed.deserialize(&mut *self.base.de).map(Some);
         }
+        if let Some(res) = self.base.de.source.integer() {
+            let (negative, value) = res?;
+            let key = if negative {
+                -1 - i128::from(value)
+            } else {
+                i128::from(value)
+            };
+            return match crate::ser::field_for_key_cursor(self.keys, &mut self.key_cursor, key) {
+                Some(field) => seed
+                    .deserialize(de::value::StrDeserializer::new(field))
+                    .map(Some),
+                None => {
+                    let mut buf = [0u8; 32];
+                    let placeholder = crate::ser::format_int_key(key, &mut buf);
+                    seed.deserialize(de::value::StrDeserializer::new(placeholder))
+                        .map(Some)
+                }
+            };
+        }
         self.base.de.with_header(false, |me, header, _| {
             let key = match header {
                 Header::Positive(x) => i128::from(x),
@@ -1473,15 +1560,16 @@ impl<'de, S: BorrowSource<'de>> de::MapAccess<'de> for ObjectAccess<'_, S> {
                     return seed.deserialize(me).map(Some);
                 }
             };
-            match crate::ser::field_for_key(self.keys, key) {
+            match crate::ser::field_for_key_cursor(self.keys, &mut self.key_cursor, key) {
                 Some(field) => seed
                     .deserialize(de::value::StrDeserializer::new(field))
                     .map(Some),
-                None => seed
-                    .deserialize(de::value::StringDeserializer::new(format!(
-                        "{INT_KEY_PLACEHOLDER}{key}"
-                    )))
-                    .map(Some),
+                None => {
+                    let mut buf = [0u8; 32];
+                    let placeholder = crate::ser::format_int_key(key, &mut buf);
+                    seed.deserialize(de::value::StrDeserializer::new(placeholder))
+                        .map(Some)
+                }
             }
         })
     }
@@ -1699,19 +1787,18 @@ impl<T: de::DeserializeOwned, R: Read> Iterator for Iter<T, R> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let de = self.de.as_mut()?;
-        let decoder = &mut de.source.0;
-        let start = decoder.offset();
+        let start = de.source.offset();
 
         // Probe for a clean end of input: end-of-file before the first byte
         // of an item terminates the stream, anywhere else it is an error.
-        let item = match decoder.pull() {
+        let item = match de.source.pull() {
             Ok(header) => {
-                decoder.push(header);
+                de.source.push(header);
                 T::deserialize(de)
             }
             Err(crate::core::Error::Io(err))
                 if err.kind() == crate::io::ErrorKind::UnexpectedEof
-                    && decoder.offset() == start =>
+                    && de.source.offset() == start =>
             {
                 self.de = None;
                 return None;
@@ -1781,7 +1868,10 @@ impl<'de, T: de::Deserialize<'de>> Iterator for SliceIter<'de, T> {
 pub fn validate<R: Read>(reader: R) -> Result<(), Error> {
     let mut decoder = Decoder::from(reader);
     let mut scratch = [0u8; SKIP_CHUNK];
-    validate_item::<_, false>(&mut decoder, DEFAULT_RECURSION_LIMIT, &mut scratch)?;
+    validate_item::<_, false>(
+        &mut ReaderScan(&mut decoder, &mut scratch),
+        DEFAULT_RECURSION_LIMIT,
+    )?;
     expect_eof(&mut decoder)
 }
 
@@ -1802,8 +1892,14 @@ pub fn validate<R: Read>(reader: R) -> Result<(), Error> {
 /// ```
 pub fn validate_slice(slice: &[u8]) -> Result<(), Error> {
     let mut decoder = Decoder::from(slice);
-    validate_item_slice::<false>(&mut decoder, DEFAULT_RECURSION_LIMIT)?;
+    validate_item::<_, false>(&mut decoder, DEFAULT_RECURSION_LIMIT)?;
     expect_eof(&mut decoder)
+}
+
+#[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn skip_slice_item(decoder: &mut Decoder<&[u8]>) -> Result<(), Error> {
+    validate_item::<_, true>(decoder, DEFAULT_RECURSION_LIMIT)
 }
 
 // Requires the input to be exhausted.
@@ -1822,154 +1918,87 @@ pub(crate) fn expect_eof<R: Read>(decoder: &mut Decoder<R>) -> Result<(), Error>
 // its (zero-initialization) cost is paid once, not per string.
 const SKIP_CHUNK: usize = 1024;
 
-// Typed deserialization budgets wrappers: after the final array, map or
-// tag, a scalar is still permitted. Exact-item validation retains its existing
-// item-depth boundary. Both modes walk skipped and captured data identically.
-fn validate_item<R: Read, const LEAF_AT_LIMIT: bool>(
-    decoder: &mut Decoder<R>,
-    depth: usize,
-    scratch: &mut [u8; SKIP_CHUNK],
-) -> Result<(), Error> {
-    let offset = decoder.offset();
-    let header = decoder.pull()?;
-    validate_header::<_, LEAF_AT_LIMIT>(decoder, header, offset, depth, scratch)
+trait ScanSource {
+    fn offset(&self) -> usize;
+    fn pull(&mut self) -> Result<Header, crate::core::Error>;
+    fn skip_bytes(&mut self, len: usize) -> Result<(), Error>;
+    fn check_utf8(&mut self, len: usize) -> Result<(), Error>;
 }
 
-fn validate_header<R: Read, const LEAF_AT_LIMIT: bool>(
-    decoder: &mut Decoder<R>,
-    header: Header,
-    offset: usize,
-    depth: usize,
-    scratch: &mut [u8; SKIP_CHUNK],
-) -> Result<(), Error> {
-    if depth == 0
-        && (!LEAF_AT_LIMIT || matches!(header, Header::Array(_) | Header::Map(_) | Header::Tag(_)))
-    {
-        return Err(Error::RecursionLimitExceeded);
+struct ReaderScan<'a, R>(&'a mut Decoder<R>, &'a mut [u8; SKIP_CHUNK]);
+
+impl<R: Read> ScanSource for ReaderScan<'_, R> {
+    #[inline]
+    fn offset(&self) -> usize {
+        self.0.offset()
     }
 
-    match header {
-        Header::Positive(..) | Header::Negative(..) | Header::Float(..) | Header::Simple(..) => {
-            Ok(())
-        }
+    #[inline]
+    fn pull(&mut self) -> Result<Header, crate::core::Error> {
+        self.0.pull()
+    }
 
-        Header::Break => Err(Error::Syntax(offset)),
+    #[inline]
+    fn skip_bytes(&mut self, len: usize) -> Result<(), Error> {
+        skip_body(self.0, len, self.1)
+    }
 
-        Header::Tag(..) => validate_item::<_, LEAF_AT_LIMIT>(decoder, depth - 1, scratch),
-
-        Header::Bytes(len) => match len {
-            Some(len) => skip_body(decoder, len, scratch),
-            None => loop {
-                let offset = decoder.offset();
-                match decoder.pull()? {
-                    Header::Break => return Ok(()),
-                    // Segments must be definite-length strings of the same
-                    // major type (RFC 8949 §3.2.3).
-                    Header::Bytes(Some(len)) => skip_body(decoder, len, scratch)?,
-                    _ => return Err(Error::Syntax(offset)),
-                }
-            },
-        },
-
-        Header::Text(len) => match len {
-            Some(len) => check_utf8_body(decoder, len, scratch),
-            None => loop {
-                let offset = decoder.offset();
-                match decoder.pull()? {
-                    Header::Break => return Ok(()),
-                    Header::Text(Some(len)) => check_utf8_body(decoder, len, scratch)?,
-                    _ => return Err(Error::Syntax(offset)),
-                }
-            },
-        },
-
-        Header::Array(len) => match len {
-            Some(len) => {
-                for _ in 0..len {
-                    validate_item::<_, LEAF_AT_LIMIT>(decoder, depth - 1, scratch)?;
-                }
-                Ok(())
-            }
-            None => loop {
-                let offset = decoder.offset();
-                match decoder.pull()? {
-                    Header::Break => return Ok(()),
-                    header => validate_header::<_, LEAF_AT_LIMIT>(
-                        decoder,
-                        header,
-                        offset,
-                        depth - 1,
-                        scratch,
-                    )?,
-                }
-            },
-        },
-
-        Header::Map(len) => match len {
-            Some(len) => {
-                for _ in 0..len {
-                    validate_item::<_, LEAF_AT_LIMIT>(decoder, depth - 1, scratch)?; // key
-                    validate_item::<_, LEAF_AT_LIMIT>(decoder, depth - 1, scratch)?;
-                    // value
-                }
-                Ok(())
-            }
-            None => {
-                let mut expecting_value = false;
-                loop {
-                    let offset = decoder.offset();
-                    match decoder.pull()? {
-                        // A break in place of a value leaves a dangling key,
-                        // which is not well-formed (RFC 8949 §5.3.1).
-                        Header::Break if expecting_value => return Err(Error::Syntax(offset)),
-                        Header::Break => return Ok(()),
-                        header => {
-                            validate_header::<_, LEAF_AT_LIMIT>(
-                                decoder,
-                                header,
-                                offset,
-                                depth - 1,
-                                scratch,
-                            )?;
-                            expecting_value = !expecting_value;
-                        }
-                    }
-                }
-            }
-        },
+    #[inline]
+    fn check_utf8(&mut self, len: usize) -> Result<(), Error> {
+        check_utf8_body(self.0, len, self.1)
     }
 }
 
-// Walks one item directly over a byte slice: string bodies are borrowed
-// (and text checked) in place, with no intermediate buffer at all.
-fn validate_item_slice<const LEAF_AT_LIMIT: bool>(
-    decoder: &mut Decoder<&[u8]>,
-    depth: usize,
-) -> Result<(), Error> {
-    let offset = decoder.offset();
-    let header = decoder.pull_slice()?;
-    validate_header_slice::<LEAF_AT_LIMIT>(decoder, header, offset, depth)
-}
-
-fn validate_header_slice<const LEAF_AT_LIMIT: bool>(
-    decoder: &mut Decoder<&[u8]>,
-    header: Header,
-    offset: usize,
-    depth: usize,
-) -> Result<(), Error> {
-    if depth == 0
-        && (!LEAF_AT_LIMIT || matches!(header, Header::Array(_) | Header::Map(_) | Header::Tag(_)))
-    {
-        return Err(Error::RecursionLimitExceeded);
+impl ScanSource for Decoder<&[u8]> {
+    #[inline]
+    fn offset(&self) -> usize {
+        Decoder::offset(self)
     }
 
-    let check_utf8 = |decoder: &mut Decoder<&[u8]>, len: usize| -> Result<(), Error> {
-        let offset = decoder.offset();
-        let body = decoder.borrow_body(len)?;
+    #[inline]
+    fn pull(&mut self) -> Result<Header, crate::core::Error> {
+        self.pull_slice()
+    }
+
+    #[inline]
+    fn skip_bytes(&mut self, len: usize) -> Result<(), Error> {
+        self.borrow_body(len).map(|_| ()).map_err(Error::Io)
+    }
+
+    #[inline]
+    fn check_utf8(&mut self, len: usize) -> Result<(), Error> {
+        let offset = Decoder::offset(self);
+        let body = self.borrow_body(len)?;
         core::str::from_utf8(body)
             .map(|_| ())
             .map_err(|_| Error::Syntax(offset))
-    };
+    }
+}
+
+// Typed deserialization budgets wrappers: after the final array, map or
+// tag, a scalar is still permitted. Exact-item validation retains its existing
+// item-depth boundary. Both modes walk skipped and captured data identically.
+#[inline]
+fn validate_item<S: ScanSource, const LEAF_AT_LIMIT: bool>(
+    source: &mut S,
+    depth: usize,
+) -> Result<(), Error> {
+    let offset = source.offset();
+    let header = source.pull()?;
+    validate_header::<S, LEAF_AT_LIMIT>(source, header, offset, depth)
+}
+
+fn validate_header<S: ScanSource, const LEAF_AT_LIMIT: bool>(
+    source: &mut S,
+    header: Header,
+    offset: usize,
+    depth: usize,
+) -> Result<(), Error> {
+    if depth == 0
+        && (!LEAF_AT_LIMIT || matches!(header, Header::Array(_) | Header::Map(_) | Header::Tag(_)))
+    {
+        return Err(Error::RecursionLimitExceeded);
+    }
 
     match header {
         Header::Positive(..) | Header::Negative(..) | Header::Float(..) | Header::Simple(..) => {
@@ -1978,31 +2007,29 @@ fn validate_header_slice<const LEAF_AT_LIMIT: bool>(
 
         Header::Break => Err(Error::Syntax(offset)),
 
-        Header::Tag(..) => validate_item_slice::<LEAF_AT_LIMIT>(decoder, depth - 1),
+        Header::Tag(..) => validate_item::<S, LEAF_AT_LIMIT>(source, depth - 1),
 
         Header::Bytes(len) => match len {
-            Some(len) => decoder.borrow_body(len).map(|_| ()).map_err(Error::Io),
+            Some(len) => source.skip_bytes(len),
             None => loop {
-                let offset = decoder.offset();
-                match decoder.pull_slice()? {
+                let offset = source.offset();
+                match source.pull()? {
                     Header::Break => return Ok(()),
                     // Segments must be definite-length strings of the same
                     // major type (RFC 8949 §3.2.3).
-                    Header::Bytes(Some(len)) => {
-                        decoder.borrow_body(len)?;
-                    }
+                    Header::Bytes(Some(len)) => source.skip_bytes(len)?,
                     _ => return Err(Error::Syntax(offset)),
                 }
             },
         },
 
         Header::Text(len) => match len {
-            Some(len) => check_utf8(decoder, len),
+            Some(len) => source.check_utf8(len),
             None => loop {
-                let offset = decoder.offset();
-                match decoder.pull_slice()? {
+                let offset = source.offset();
+                match source.pull()? {
                     Header::Break => return Ok(()),
-                    Header::Text(Some(len)) => check_utf8(decoder, len)?,
+                    Header::Text(Some(len)) => source.check_utf8(len)?,
                     _ => return Err(Error::Syntax(offset)),
                 }
             },
@@ -2011,16 +2038,16 @@ fn validate_header_slice<const LEAF_AT_LIMIT: bool>(
         Header::Array(len) => match len {
             Some(len) => {
                 for _ in 0..len {
-                    validate_item_slice::<LEAF_AT_LIMIT>(decoder, depth - 1)?;
+                    validate_item::<S, LEAF_AT_LIMIT>(source, depth - 1)?;
                 }
                 Ok(())
             }
             None => loop {
-                let offset = decoder.offset();
-                match decoder.pull_slice()? {
+                let offset = source.offset();
+                match source.pull()? {
                     Header::Break => return Ok(()),
                     header => {
-                        validate_header_slice::<LEAF_AT_LIMIT>(decoder, header, offset, depth - 1)?
+                        validate_header::<S, LEAF_AT_LIMIT>(source, header, offset, depth - 1)?
                     }
                 }
             },
@@ -2029,27 +2056,22 @@ fn validate_header_slice<const LEAF_AT_LIMIT: bool>(
         Header::Map(len) => match len {
             Some(len) => {
                 for _ in 0..len {
-                    validate_item_slice::<LEAF_AT_LIMIT>(decoder, depth - 1)?; // key
-                    validate_item_slice::<LEAF_AT_LIMIT>(decoder, depth - 1)?; // value
+                    validate_item::<S, LEAF_AT_LIMIT>(source, depth - 1)?; // key
+                    validate_item::<S, LEAF_AT_LIMIT>(source, depth - 1)?; // value
                 }
                 Ok(())
             }
             None => {
                 let mut expecting_value = false;
                 loop {
-                    let offset = decoder.offset();
-                    match decoder.pull_slice()? {
+                    let offset = source.offset();
+                    match source.pull()? {
                         // A break in place of a value leaves a dangling key,
                         // which is not well-formed (RFC 8949 §5.3.1).
                         Header::Break if expecting_value => return Err(Error::Syntax(offset)),
                         Header::Break => return Ok(()),
                         header => {
-                            validate_header_slice::<LEAF_AT_LIMIT>(
-                                decoder,
-                                header,
-                                offset,
-                                depth - 1,
-                            )?;
+                            validate_header::<S, LEAF_AT_LIMIT>(source, header, offset, depth - 1)?;
                             expecting_value = !expecting_value;
                         }
                     }

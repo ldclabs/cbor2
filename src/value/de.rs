@@ -1,5 +1,4 @@
-use alloc::{boxed::Box, format, string::String, vec::Vec};
-use core::iter::Peekable;
+use alloc::{boxed::Box, string::String, vec::Vec};
 
 use serde::de::{self, Deserializer as _};
 
@@ -8,6 +7,14 @@ use crate::core::tag;
 use crate::ser::StructShape;
 use crate::simple::SimpleAccess;
 use crate::tag::TagAccess;
+
+#[inline]
+fn untag(mut value: &Value) -> &Value {
+    while let Value::Tag(.., inner) = value {
+        value = inner;
+    }
+    value
+}
 
 impl From<Integer> for de::Unexpected<'_> {
     #[inline]
@@ -277,7 +284,7 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
             Value::Bytes(x) => visitor.visit_bytes(x),
             Value::Text(x) => visitor.visit_str(x),
             Value::Array(x) => visit_seq(x, self.1, visitor),
-            Value::Map(x) => visit_map(x, self.1, visitor),
+            Value::Map(x) => visit_map(x, "", self.1, visitor),
             Value::Bool(x) => visitor.visit_bool(*x),
             Value::Null => visitor.visit_none(),
             Value::Simple(x) => visitor.visit_enum(SimpleAccess::new(*x)),
@@ -303,26 +310,17 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
 
     #[inline]
     fn deserialize_bool<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
-        match value {
+        match untag(self.0) {
             Value::Bool(x) => visitor.visit_bool(*x),
             Value::Simple(crate::Simple::FALSE) => visitor.visit_bool(false),
             Value::Simple(crate::Simple::TRUE) => visitor.visit_bool(true),
-            _ => Err(de::Error::invalid_type(value.into(), &"bool")),
+            value => Err(de::Error::invalid_type(value.into(), &"bool")),
         }
     }
 
     #[inline]
     fn deserialize_f32<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(_, inner) = value {
-            value = inner;
-        }
-        if let Value::Float(value) = value {
+        if let Value::Float(value) = untag(self.0) {
             if let Some(bits) = crate::core::f64_to_f32(*value) {
                 return visitor.visit_f32(f32::from_bits(bits));
             }
@@ -332,14 +330,9 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
 
     #[inline]
     fn deserialize_f64<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
-        match value {
+        match untag(self.0) {
             Value::Float(x) => visitor.visit_f64(*x),
-            _ => Err(de::Error::invalid_type(value.into(), &"f64")),
+            value => Err(de::Error::invalid_type(value.into(), &"f64")),
         }
     }
 
@@ -384,30 +377,20 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
     }
 
     fn deserialize_char<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
+        let value = untag(self.0);
         if let Value::Text(x) = value {
             let mut chars = x.chars();
             if let (Some(c), None) = (chars.next(), chars.next()) {
                 return visitor.visit_char(c);
             }
         }
-
         Err(de::Error::invalid_type(value.into(), &"char"))
     }
 
     fn deserialize_str<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
-        match value {
+        match untag(self.0) {
             Value::Text(x) => visitor.visit_str(x),
-            _ => Err(de::Error::invalid_type(value.into(), &"str")),
+            value => Err(de::Error::invalid_type(value.into(), &"str")),
         }
     }
 
@@ -416,15 +399,10 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
     }
 
     fn deserialize_bytes<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
-        match value {
+        match untag(self.0) {
             Value::Bytes(x) => visitor.visit_bytes(x),
             Value::Array(x) => visit_seq(x, self.1, visitor),
-            _ => Err(de::Error::invalid_type(value.into(), &"bytes")),
+            value => Err(de::Error::invalid_type(value.into(), &"bytes")),
         }
     }
 
@@ -436,27 +414,17 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
     }
 
     fn deserialize_seq<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
-        match value {
+        match untag(self.0) {
             Value::Array(x) => visit_seq(x, self.1, visitor),
             Value::Bytes(x) => crate::de::visit_byte_seq(x, visitor).map_err(de::Error::custom),
-            _ => Err(de::Error::invalid_type(value.into(), &"array")),
+            value => Err(de::Error::invalid_type(value.into(), &"array")),
         }
     }
 
     fn deserialize_map<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
-        match value {
-            Value::Map(x) => visit_map(x, self.1, visitor),
-            _ => Err(de::Error::invalid_type(value.into(), &"map")),
+        match untag(self.0) {
+            Value::Map(x) => visit_map(x, "", self.1, visitor),
+            value => Err(de::Error::invalid_type(value.into(), &"map")),
         }
     }
 
@@ -470,13 +438,9 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
             return self.deserialize_map(visitor);
         };
 
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
+        let value = untag(self.0);
         match (marker.shape, value) {
-            (StructShape::Map, Value::Map(x)) => visit_struct_map(x, marker.keys, visitor),
+            (StructShape::Map, Value::Map(x)) => visit_map(x, marker.keys, self.1, visitor),
             (StructShape::Map, _) => Err(de::Error::invalid_type(value.into(), &"map")),
             (StructShape::Array, Value::Array(x)) => visit_seq(x, self.1, visitor),
             (StructShape::Array, _) => Err(de::Error::invalid_type(value.into(), &"array")),
@@ -504,16 +468,11 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
         self,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
-        match value {
+        match untag(self.0) {
             Value::Text(x) => visitor.visit_str(x),
             Value::Bytes(x) => visitor.visit_bytes(x),
             // Integer keys match struct fields through the key table of a
-            // marked struct (handled in `StructAccess`). In normal
+            // marked struct (handled in `ValueMapAccess`). In normal
             // identifier positions they take a placeholder form that matches
             // no field, so they are simply unknown. The preserve mode is only
             // used by derived `#[serde(flatten)]` recovery, where serde needs
@@ -525,15 +484,15 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
                 } else if let Ok(key) = i64::try_from(key) {
                     visitor.visit_i64(key)
                 } else {
-                    visitor.visit_str(&format!("{}{}", crate::de::INT_KEY_PLACEHOLDER, key))
+                    let mut buf = [0u8; 32];
+                    visitor.visit_str(crate::ser::format_int_key(key, &mut buf))
                 }
             }
-            Value::Integer(x) => visitor.visit_str(&format!(
-                "{}{}",
-                crate::de::INT_KEY_PLACEHOLDER,
-                i128::from(*x)
-            )),
-            _ => Err(de::Error::invalid_type(value.into(), &"str or integer")),
+            Value::Integer(x) => {
+                let mut buf = [0u8; 32];
+                visitor.visit_str(crate::ser::format_int_key(i128::from(*x), &mut buf))
+            }
+            value => Err(de::Error::invalid_type(value.into(), &"str or integer")),
         }
     }
 
@@ -558,16 +517,11 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
 
     #[inline]
     fn deserialize_unit<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
-        match value {
+        match untag(self.0) {
             Value::Null | Value::Simple(crate::Simple::NULL | crate::Simple::UNDEFINED) => {
                 visitor.visit_unit()
             }
-            _ => Err(de::Error::invalid_type(value.into(), &"null")),
+            value => Err(de::Error::invalid_type(value.into(), &"null")),
         }
     }
 
@@ -604,21 +558,16 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
     fn deserialize_enum<V: de::Visitor<'de>>(
         self,
         name: &'static str,
-        variants: &'static [&'static str],
+        _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         if name == crate::simple::NAME {
-            let mut value = self.0;
-            while let Value::Tag(.., v) = value {
-                value = v;
-            }
-
-            return match value {
+            return match untag(self.0) {
                 Value::Simple(x) => visitor.visit_enum(SimpleAccess::new(*x)),
                 Value::Bool(false) => visitor.visit_enum(SimpleAccess::new(crate::Simple::FALSE)),
                 Value::Bool(true) => visitor.visit_enum(SimpleAccess::new(crate::Simple::TRUE)),
                 Value::Null => visitor.visit_enum(SimpleAccess::new(crate::Simple::NULL)),
-                _ => Err(de::Error::invalid_type(value.into(), &"simple value")),
+                value => Err(de::Error::invalid_type(value.into(), &"simple value")),
             };
         }
 
@@ -632,16 +581,20 @@ impl<'de> de::Deserializer<'de> for Deserializer<&Value> {
             return visitor.visit_enum(TagAccess::new(parent, tag));
         }
 
-        match self.0 {
-            Value::Tag(.., v) => self
-                .nested(v.as_ref())
-                .deserialize_enum(name, variants, visitor),
-            Value::Map(x) if x.len() == 1 => visitor.visit_enum(KeyedEnum {
-                pair: &x[0],
+        match untag(self.0) {
+            Value::Map(x) if x.len() == 1 => visitor.visit_enum(ValueEnum {
+                key: &x[0].0,
+                payload: Some(&x[0].1),
                 marker: crate::ser::parse_struct_marker(name),
+                mode: self.1,
             }),
-            x @ Value::Text(..) => visitor.visit_enum(self.nested(x)),
-            _ => Err(de::Error::invalid_type(self.0.into(), &"map")),
+            x @ Value::Text(..) => visitor.visit_enum(ValueEnum {
+                key: x,
+                payload: None,
+                marker: None,
+                mode: self.1,
+            }),
+            value => Err(de::Error::invalid_type(value.into(), &"map")),
         }
     }
 
@@ -664,29 +617,38 @@ fn visit_seq<'de, V: de::Visitor<'de>>(
     Ok(value)
 }
 
+#[inline]
 fn visit_map<'de, V: de::Visitor<'de>>(
     items: &[(Value, Value)],
+    keys: &'static str,
     mode: IdentifierMode,
     visitor: V,
 ) -> Result<V::Value, Error> {
-    let mut access = Deserializer(items.iter().peekable(), mode);
-    let value = visitor.visit_map(&mut access)?;
-    if access.0.next().is_some() {
-        return Err(de::Error::custom("unconsumed map entries"));
+    if keys.is_empty() {
+        visit_map_with::<false, _>(items, "", mode, visitor)
+    } else {
+        visit_map_with::<true, _>(items, keys, mode, visitor)
     }
-    Ok(value)
 }
 
-fn visit_struct_map<'de, V: de::Visitor<'de>>(
+#[inline]
+fn visit_map_with<'de, const KEYED: bool, V: de::Visitor<'de>>(
     items: &[(Value, Value)],
     keys: &'static str,
+    mode: IdentifierMode,
     visitor: V,
 ) -> Result<V::Value, Error> {
-    let mut access = StructAccess {
-        iter: items.iter().peekable(),
+    let mut access = ValueMapAccess::<_, KEYED> {
+        iter: items.iter(),
+        pending: None,
         keys,
+        key_cursor: keys,
+        mode,
     };
     let value = visitor.visit_map(&mut access)?;
+    if access.pending.is_some() {
+        return Err(de::Error::custom("missing map value"));
+    }
     if access.iter.next().is_some() {
         return Err(de::Error::custom("unconsumed map entries"));
     }
@@ -717,8 +679,40 @@ impl<'a, 'de, T: Iterator<Item = &'a Value>> de::SeqAccess<'de> for Deserializer
     }
 }
 
-impl<'a, 'de, T: Iterator<Item = &'a (Value, Value)>> de::MapAccess<'de>
-    for Deserializer<Peekable<T>>
+struct ValueMapAccess<'a, T, const KEYED: bool = false> {
+    iter: T,
+    pending: Option<&'a Value>,
+    keys: &'static str,
+    key_cursor: &'static str,
+    mode: IdentifierMode,
+}
+
+impl<'a, T, const KEYED: bool> ValueMapAccess<'a, T, KEYED> {
+    fn next_keyed<'de, K: de::DeserializeSeed<'de>>(
+        &mut self,
+        key: &'a Value,
+        seed: K,
+    ) -> Result<Option<K::Value>, Error> {
+        let Value::Integer(x) = untag(key) else {
+            return seed.deserialize(Deserializer(key, self.mode)).map(Some);
+        };
+        let key = i128::from(*x);
+        match crate::ser::field_for_key_cursor(self.keys, &mut self.key_cursor, key) {
+            Some(field) => seed
+                .deserialize(de::value::StrDeserializer::new(field))
+                .map(Some),
+            None => {
+                let mut buf = [0u8; 32];
+                let placeholder = crate::ser::format_int_key(key, &mut buf);
+                seed.deserialize(de::value::StrDeserializer::new(placeholder))
+                    .map(Some)
+            }
+        }
+    }
+}
+
+impl<'a, 'de, T: Iterator<Item = &'a (Value, Value)>, const KEYED: bool> de::MapAccess<'de>
+    for ValueMapAccess<'a, T, KEYED>
 {
     type Error = Error;
 
@@ -727,10 +721,17 @@ impl<'a, 'de, T: Iterator<Item = &'a (Value, Value)>> de::MapAccess<'de>
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, Self::Error> {
-        let mode = self.1;
-        match self.0.peek() {
-            None => Ok(None),
-            Some(x) => Ok(Some(seed.deserialize(Deserializer(&x.0, mode))?)),
+        if self.pending.is_some() {
+            return Err(de::Error::custom("expected map value"));
+        }
+        let Some((key, value)) = self.iter.next() else {
+            return Ok(None);
+        };
+        self.pending = Some(value);
+        if KEYED {
+            self.next_keyed(key, seed)
+        } else {
+            seed.deserialize(Deserializer(key, self.mode)).map(Some)
         }
     }
 
@@ -739,12 +740,11 @@ impl<'a, 'de, T: Iterator<Item = &'a (Value, Value)>> de::MapAccess<'de>
         &mut self,
         seed: V,
     ) -> Result<V::Value, Self::Error> {
-        let mode = self.1;
-        let pair = self
-            .0
-            .next()
-            .ok_or_else(|| <Error as de::Error>::custom("missing map value"))?;
-        seed.deserialize(Deserializer(&pair.1, mode))
+        let value = self
+            .pending
+            .take()
+            .ok_or_else(|| <Error as de::Error>::custom("map value requested before key"))?;
+        seed.deserialize(Deserializer(value, self.mode))
     }
 
     #[inline]
@@ -753,77 +753,23 @@ impl<'a, 'de, T: Iterator<Item = &'a (Value, Value)>> de::MapAccess<'de>
         kseed: K,
         vseed: V,
     ) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
-        let mode = self.1;
-        match self.0.next() {
+        if self.pending.is_some() {
+            return Err(de::Error::custom("expected map value"));
+        }
+        if !self.keys.is_empty() {
+            let Some(key) = self.next_key_seed(kseed)? else {
+                return Ok(None);
+            };
+            let value = self.next_value_seed(vseed)?;
+            return Ok(Some((key, value)));
+        }
+        match self.iter.next() {
             Some((k, v)) => Ok(Some((
-                kseed.deserialize(Deserializer(k, mode))?,
-                vseed.deserialize(Deserializer(v, mode))?,
+                kseed.deserialize(Deserializer(k, self.mode))?,
+                vseed.deserialize(Deserializer(v, self.mode))?,
             ))),
             None => Ok(None),
         }
-    }
-
-    #[inline]
-    fn size_hint(&self) -> Option<usize> {
-        match self.0.size_hint() {
-            (lower, Some(upper)) if lower == upper => Some(upper),
-            _ => None,
-        }
-    }
-}
-
-// Map access for a marked struct: integer keys translate to field names
-// through the `<field>=<key>` table of the container marker; everything
-// else deserializes as usual.
-struct StructAccess<'a, T: Iterator<Item = &'a (Value, Value)>> {
-    iter: Peekable<T>,
-    keys: &'static str,
-}
-
-impl<'a, 'de, T: Iterator<Item = &'a (Value, Value)>> de::MapAccess<'de> for StructAccess<'a, T> {
-    type Error = Error;
-
-    fn next_key_seed<K: de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: K,
-    ) -> Result<Option<K::Value>, Self::Error> {
-        let Some(pair) = self.iter.peek() else {
-            return Ok(None);
-        };
-        let pair: &'a (Value, Value) = pair;
-
-        // Tags around a key are transparent, as in deserialize_identifier.
-        let mut key = &pair.0;
-        while let Value::Tag(.., v) = key {
-            key = v;
-        }
-
-        let Value::Integer(x) = key else {
-            return seed.deserialize(Deserializer::new(&pair.0)).map(Some);
-        };
-
-        let key = i128::from(*x);
-        match crate::ser::field_for_key(self.keys, key) {
-            Some(field) => seed
-                .deserialize(de::value::StrDeserializer::new(field))
-                .map(Some),
-            // An unmapped integer key takes the placeholder form, so it
-            // is an unknown field, exactly as in a plain struct.
-            None => seed
-                .deserialize(de::value::StringDeserializer::new(format!(
-                    "{}{key}",
-                    crate::de::INT_KEY_PLACEHOLDER
-                )))
-                .map(Some),
-        }
-    }
-
-    #[inline]
-    fn next_value_seed<V: de::DeserializeSeed<'de>>(
-        &mut self,
-        seed: V,
-    ) -> Result<V::Value, Self::Error> {
-        seed.deserialize(Deserializer::new(&self.iter.next().expect("peeked").1))
     }
 
     #[inline]
@@ -835,44 +781,41 @@ impl<'a, 'de, T: Iterator<Item = &'a (Value, Value)>> de::MapAccess<'de> for Str
     }
 }
 
-// Enum access for the single-entry map form, carrying the key table of a
-// marked enum (empty otherwise) into its struct variants.
-struct KeyedEnum<'a> {
-    pair: &'a (Value, Value),
+// Unified enum access for both bare text unit variants (`payload: None`) and
+// single-entry map variants (`payload: Some(value)`).
+struct ValueEnum<'a> {
+    key: &'a Value,
+    payload: Option<&'a Value>,
     marker: Option<crate::ser::StructMarker<'static>>,
+    mode: IdentifierMode,
 }
 
-impl<'a, 'de> de::EnumAccess<'de> for KeyedEnum<'a> {
+impl<'a, 'de> de::EnumAccess<'de> for ValueEnum<'a> {
     type Error = Error;
-    type Variant = KeyedVariant<'a>;
+    type Variant = Self;
 
     #[inline]
     fn variant_seed<V: de::DeserializeSeed<'de>>(
         self,
         seed: V,
     ) -> Result<(V::Value, Self::Variant), Self::Error> {
-        let key = seed.deserialize(Deserializer::new(&self.pair.0))?;
-        Ok((
-            key,
-            KeyedVariant {
-                value: &self.pair.1,
-                marker: self.marker,
-            },
-        ))
+        let key = seed.deserialize(Deserializer(self.key, self.mode))?;
+        Ok((key, self))
     }
 }
 
-struct KeyedVariant<'a> {
-    value: &'a Value,
-    marker: Option<crate::ser::StructMarker<'static>>,
-}
-
-impl<'de> de::VariantAccess<'de> for KeyedVariant<'_> {
+impl<'de> de::VariantAccess<'de> for ValueEnum<'_> {
     type Error = Error;
 
     #[inline]
     fn unit_variant(self) -> Result<(), Self::Error> {
-        de::VariantAccess::unit_variant(Deserializer::new(self.value))
+        let Some(value) = self.payload else {
+            return Ok(());
+        };
+        match untag(value) {
+            Value::Null | Value::Simple(crate::Simple::NULL | crate::Simple::UNDEFINED) => Ok(()),
+            value => Err(de::Error::invalid_type(value.into(), &"unit")),
+        }
     }
 
     #[inline]
@@ -880,7 +823,13 @@ impl<'de> de::VariantAccess<'de> for KeyedVariant<'_> {
         self,
         seed: U,
     ) -> Result<U::Value, Self::Error> {
-        seed.deserialize(Deserializer::new(self.value))
+        let Some(value) = self.payload else {
+            return Err(de::Error::invalid_type(
+                de::Unexpected::UnitVariant,
+                &"newtype variant",
+            ));
+        };
+        seed.deserialize(Deserializer(value, self.mode))
     }
 
     #[inline]
@@ -889,7 +838,13 @@ impl<'de> de::VariantAccess<'de> for KeyedVariant<'_> {
         _len: usize,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        Deserializer::new(self.value).deserialize_seq(visitor)
+        let Some(value) = self.payload else {
+            return Err(de::Error::invalid_type(
+                de::Unexpected::UnitVariant,
+                &"tuple variant",
+            ));
+        };
+        Deserializer(value, self.mode).deserialize_seq(visitor)
     }
 
     #[inline]
@@ -898,115 +853,28 @@ impl<'de> de::VariantAccess<'de> for KeyedVariant<'_> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        let mut value = self.value;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
+        let Some(value) = self.payload else {
+            return Err(de::Error::invalid_type(
+                de::Unexpected::UnitVariant,
+                &"struct variant",
+            ));
+        };
+        let value = untag(value);
         let shape = self
             .marker
             .as_ref()
             .map_or(StructShape::Map, |marker| marker.shape);
         match (shape, value) {
-            (StructShape::Map, Value::Map(x)) => visit_struct_map(
+            (StructShape::Map, Value::Map(x)) => visit_map(
                 x,
                 self.marker.as_ref().map_or("", |marker| marker.keys),
+                self.mode,
                 visitor,
             ),
             (StructShape::Map, _) => Err(de::Error::invalid_type(value.into(), &"map")),
-            (StructShape::Array, Value::Array(x)) => {
-                visit_seq(x, IdentifierMode::Placeholder, visitor)
-            }
+            (StructShape::Array, Value::Array(x)) => visit_seq(x, self.mode, visitor),
             (StructShape::Array, _) => Err(de::Error::invalid_type(value.into(), &"array")),
         }
-    }
-}
-
-impl<'de> de::EnumAccess<'de> for Deserializer<&Value> {
-    type Error = Error;
-    type Variant = TextVariant;
-
-    #[inline]
-    fn variant_seed<V: de::DeserializeSeed<'de>>(
-        self,
-        seed: V,
-    ) -> Result<(V::Value, Self::Variant), Self::Error> {
-        let key = seed.deserialize(self)?;
-        Ok((key, TextVariant))
-    }
-}
-
-struct TextVariant;
-
-impl<'de> de::VariantAccess<'de> for TextVariant {
-    type Error = Error;
-    fn unit_variant(self) -> Result<(), Error> {
-        Ok(())
-    }
-    fn newtype_variant_seed<U: de::DeserializeSeed<'de>>(self, _: U) -> Result<U::Value, Error> {
-        Err(de::Error::invalid_type(
-            de::Unexpected::UnitVariant,
-            &"newtype variant",
-        ))
-    }
-    fn tuple_variant<V: de::Visitor<'de>>(self, _: usize, _: V) -> Result<V::Value, Error> {
-        Err(de::Error::invalid_type(
-            de::Unexpected::UnitVariant,
-            &"tuple variant",
-        ))
-    }
-    fn struct_variant<V: de::Visitor<'de>>(
-        self,
-        _: &'static [&'static str],
-        _: V,
-    ) -> Result<V::Value, Error> {
-        Err(de::Error::invalid_type(
-            de::Unexpected::UnitVariant,
-            &"struct variant",
-        ))
-    }
-}
-
-impl<'de> de::VariantAccess<'de> for Deserializer<&Value> {
-    type Error = Error;
-
-    #[inline]
-    fn unit_variant(self) -> Result<(), Self::Error> {
-        let mut value = self.0;
-        while let Value::Tag(.., v) = value {
-            value = v;
-        }
-
-        match value {
-            Value::Null | Value::Simple(crate::Simple::NULL | crate::Simple::UNDEFINED) => Ok(()),
-            _ => Err(de::Error::invalid_type(value.into(), &"unit")),
-        }
-    }
-
-    #[inline]
-    fn newtype_variant_seed<U: de::DeserializeSeed<'de>>(
-        self,
-        seed: U,
-    ) -> Result<U::Value, Self::Error> {
-        seed.deserialize(self)
-    }
-
-    #[inline]
-    fn tuple_variant<V: de::Visitor<'de>>(
-        self,
-        _len: usize,
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.deserialize_seq(visitor)
-    }
-
-    #[inline]
-    fn struct_variant<V: de::Visitor<'de>>(
-        self,
-        _fields: &'static [&'static str],
-        visitor: V,
-    ) -> Result<V::Value, Self::Error> {
-        self.deserialize_map(visitor)
     }
 }
 
@@ -1055,11 +923,23 @@ mod tests {
     fn size_hint_follows_the_iterator() {
         let pairs = [(Value::Null, Value::Null), (Value::Null, Value::Null)];
 
-        let exact = Deserializer::new(pairs.iter().peekable());
+        let exact = ValueMapAccess::<_, false> {
+            iter: pairs.iter(),
+            pending: None,
+            keys: "",
+            key_cursor: "",
+            mode: IdentifierMode::Placeholder,
+        };
         assert_eq!(de::MapAccess::size_hint(&exact), Some(2));
 
         // A filtered iterator no longer knows its exact length.
-        let inexact = Deserializer::new(pairs.iter().filter(|_| true).peekable());
+        let inexact = ValueMapAccess::<_, false> {
+            iter: pairs.iter().filter(|_| true),
+            pending: None,
+            keys: "",
+            key_cursor: "",
+            mode: IdentifierMode::Placeholder,
+        };
         assert_eq!(de::MapAccess::size_hint(&inexact), None);
     }
 }

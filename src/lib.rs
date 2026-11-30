@@ -633,7 +633,9 @@ pub use serde as __serde;
 #[doc(hidden)]
 pub mod __private {
     pub use crate::flatten::fields::{
-        deserializer as flatten_deserializer, serialize as flatten_serialize_fields,
+        deserializer as flatten_deserializer,
+        deserializer_with_aliases as flatten_deserializer_with_aliases,
+        serialize as flatten_serialize_fields,
     };
     pub use crate::flatten::{deserialize as flatten_deserialize, serialize as flatten_serialize};
     use alloc::string::String;
