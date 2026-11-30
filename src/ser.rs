@@ -309,98 +309,98 @@ pub(crate) fn parse_struct_marker(name: &str) -> Option<StructMarker<'_>> {
     Some(StructMarker { tag, keys, shape })
 }
 
-// Search for the field name directly instead of splitting every preceding
-// entry at both delimiters. Boundary checks preserve first-valid-entry
-// semantics even for hand-written markers with duplicate or invalid entries.
-#[cfg(test)]
-#[inline]
-pub(crate) fn key_for_field(keys: &str, field: &str) -> Option<i128> {
-    key_for_field_from(keys, "", field).0
+// A cursor over the declaration-order key table. Each bit records that a
+// label with that fingerprint precedes the cursor. A possible repeat starts
+// the search at the beginning so hand-written tables keep their first match.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KeyCursor {
+    offset: usize,
+    seen: u64,
 }
 
-#[inline(never)]
-fn key_for_field_from<'a>(keys: &'a str, cursor: &'a str, field: &str) -> (Option<i128>, &'a str) {
-    if keys.is_empty() || field.contains([';', '=']) {
+impl KeyCursor {
+    #[inline]
+    fn bit(label: &[u8]) -> u64 {
+        let last = label.last().copied().unwrap_or(0);
+        let bucket = last.wrapping_add((label.len() as u8) << 4);
+        1u64 << (bucket & 63)
+    }
+
+    #[inline(always)]
+    fn lookup<'a, const BY_NUMBER: bool, T>(
+        &mut self,
+        table: &'a str,
+        target: &[u8],
+        match_entry: impl Fn(&'a str) -> Option<T>,
+    ) -> Option<T> {
+        let bit = Self::bit(target);
+        if self.seen & bit == 0 {
+            let rest = &table[self.offset..];
+            let (entry, next) = rest.split_once(';').unwrap_or((rest, ""));
+            if let Some(mapped) = match_entry(entry) {
+                self.seen |= bit;
+                self.offset = table.len() - next.len();
+                return Some(mapped);
+            }
+        }
+        self.search::<BY_NUMBER, _>(table, bit, match_entry)
+    }
+
+    #[inline(never)]
+    fn search<'a, const BY_NUMBER: bool, T>(
+        &mut self,
+        table: &'a str,
+        bit: u64,
+        match_entry: impl Fn(&'a str) -> Option<T>,
+    ) -> Option<T> {
+        let mut seen = 0;
+        let mut rest = table;
+        while !rest.is_empty() {
+            let (entry, next) = rest.split_once(';').unwrap_or((rest, ""));
+            rest = next;
+            if let Some(mapped) = match_entry(entry) {
+                self.seen = seen | bit;
+                self.offset = table.len() - rest.len();
+                return Some(mapped);
+            }
+            if let Some((name, number)) = entry.split_once('=') {
+                let label = if BY_NUMBER { number } else { name };
+                seen |= Self::bit(label.as_bytes());
+            }
+        }
+        None
+    }
+}
+
+#[inline(always)]
+pub(crate) fn key_for_field_cursor(
+    keys: &str,
+    mut cursor: KeyCursor,
+    field: &str,
+) -> (Option<i128>, KeyCursor) {
+    if keys.is_empty() || field.contains('=') {
         return (None, cursor);
     }
-    for (start, _) in keys.match_indices(field) {
-        if start != 0 && keys.as_bytes()[start - 1] != b';' {
-            continue;
-        }
-        let Some(rest) = keys[start + field.len()..].strip_prefix('=') else {
-            continue;
-        };
-        let (decimal, next) = rest.split_once(';').unwrap_or((rest, ""));
-        if let Some(value) = canonical_int(decimal) {
-            return (Some(value), next);
-        }
-    }
-    (None, cursor)
+    let key = cursor.lookup::<false, _>(keys, field.as_bytes(), |entry| {
+        canonical_int(entry.strip_prefix(field)?.strip_prefix('=')?)
+    });
+    (key, cursor)
 }
 
-// O(1) fast path when struct fields are serialized in declaration order,
-// falling back to a full marker scan for skipped or reordered fields.
-// Returns the updated cursor by value so `CollectionSerializer` never has
-// its address taken and LLVM can scalar-replace every field into registers.
-#[inline]
-pub(crate) fn key_for_field_cursor<'a>(
-    keys: &'a str,
-    cursor: &'a str,
-    field: &str,
-) -> (Option<i128>, &'a str) {
-    if let Some(rest) = cursor.strip_prefix(field).and_then(|r| r.strip_prefix('=')) {
-        let (decimal, next) = rest.split_once(';').unwrap_or((rest, ""));
-        if let Some(value) = canonical_int(decimal) {
-            return (Some(value), next);
-        }
-    }
-    key_for_field_from(keys, cursor, field)
-}
-
-// The struct field name for an integer map key, if the key table maps it.
-// Only the (alloc-gated) deserializers translate keys in this direction.
-//
-// Only canonical decimals are valid entries, and a key has exactly one
-// canonical spelling, so rendering the key once and comparing text matches
-// the same entries as parsing every entry would.
-#[cfg(all(feature = "alloc", test))]
-pub(crate) fn field_for_key(keys: &str, key: i128) -> Option<&str> {
-    let mut cursor = keys;
-    field_for_key_cursor(keys, &mut cursor, key)
-}
-
-// Cursor-accelerated key lookup: checks the next declaration-order entry
-// first, then falls back to scanning the table from the start.
+// Only canonical decimal spellings match an integer label.
 #[cfg(feature = "alloc")]
 #[inline]
 pub(crate) fn field_for_key_cursor<'a>(
     keys: &'a str,
-    cursor: &mut &'a str,
+    cursor: &mut KeyCursor,
     key: i128,
 ) -> Option<&'a str> {
-    let mut buffer = [0u8; 40];
-    let target = decimal(key, &mut buffer);
-    if !cursor.is_empty() {
-        let (entry, next) = cursor.split_once(';').unwrap_or((*cursor, ""));
-        if let Some((name, k)) = entry.split_once('=') {
-            if k.as_bytes() == target {
-                *cursor = next;
-                return Some(name);
-            }
-        }
-    }
-    let mut rest = keys;
-    while !rest.is_empty() {
-        let (entry, next) = rest.split_once(';').unwrap_or((rest, ""));
-        if let Some((name, k)) = entry.split_once('=') {
-            if k.as_bytes() == target {
-                *cursor = next;
-                return Some(name);
-            }
-        }
-        rest = next;
-    }
-    None
+    let mut buf = [0u8; 40];
+    let target = decimal(key, &mut buf);
+    cursor.lookup::<true, _>(keys, target, |entry| {
+        let (name, number) = entry.split_once('=')?;
+        (number.as_bytes() == target).then_some(name)
+    })
 }
 
 // Formats the unknown-integer-key placeholder on the stack without allocating.
@@ -525,13 +525,13 @@ impl<W: Write> From<Encoder<W>> for Serializer<W> {
 impl<W: Write> Serializer<W> {
     // Writes a struct field key for a marked struct: an integer for fields
     // named in the container's key table (COSE-style), text otherwise.
-    #[inline]
+    #[inline(always)]
     fn push_mapped_field_key(
         &mut self,
         keys: &'static str,
-        cursor: &'static str,
+        cursor: KeyCursor,
         key: &'static str,
-    ) -> Result<&'static str, Error> {
+    ) -> Result<KeyCursor, Error> {
         let (mapped, next) = key_for_field_cursor(keys, cursor, key);
         match mapped {
             Some(n) if n >= 0 => self.0.positive(n as u64)?,
@@ -775,7 +775,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             tag: false,
             shape: StructShape::Map,
             keys: "",
-            key_cursor: "",
+            key_cursor: KeyCursor::default(),
         })
     }
 
@@ -811,7 +811,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
                 tag: true,
                 shape: StructShape::Map,
                 keys: "",
-                key_cursor: "",
+                key_cursor: KeyCursor::default(),
             });
         }
 
@@ -824,7 +824,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             tag: false,
             shape: StructShape::Map,
             keys: "",
-            key_cursor: "",
+            key_cursor: KeyCursor::default(),
         })
     }
 
@@ -837,7 +837,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             tag: false,
             shape: StructShape::Map,
             keys: "",
-            key_cursor: "",
+            key_cursor: KeyCursor::default(),
         })
     }
 
@@ -868,7 +868,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             tag: false,
             shape,
             keys,
-            key_cursor: keys,
+            key_cursor: KeyCursor::default(),
         })
     }
 
@@ -896,7 +896,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             tag: false,
             shape,
             keys,
-            key_cursor: keys,
+            key_cursor: KeyCursor::default(),
         })
     }
 
@@ -1004,8 +1004,8 @@ pub struct CollectionSerializer<'a, W> {
     // The `<field>=<key>` table of a marked struct (see [`STRUCT_MARKER`]);
     // empty for everything else.
     keys: &'static str,
-    // Cursor into `keys` for O(1) declaration-order field lookup.
-    key_cursor: &'static str,
+    // Next declaration-order entry in `keys`.
+    key_cursor: KeyCursor,
 }
 
 impl<W: Write> CollectionSerializer<'_, W> {
@@ -1425,7 +1425,11 @@ mod tests {
             ("a;aa", None),
             ("missing", None),
         ] {
-            assert_eq!(key_for_field(keys, name), expected, "{name}");
+            assert_eq!(
+                key_for_field_cursor(keys, KeyCursor::default(), name).0,
+                expected,
+                "{name}"
+            );
         }
     }
 
@@ -1433,13 +1437,34 @@ mod tests {
     #[test]
     fn field_lookup_matches_canonical_entries_only() {
         let keys = "a=01;b=-0;c=+3;d=3;e=-18446744073709551616;f=18446744073709551615;g=-7;h=0";
-        assert_eq!(field_for_key(keys, 1), None);
-        assert_eq!(field_for_key(keys, 3), Some("d"));
-        assert_eq!(field_for_key(keys, 0), Some("h"));
-        assert_eq!(field_for_key(keys, -7), Some("g"));
-        assert_eq!(field_for_key(keys, -(1i128 << 64)), Some("e"));
-        assert_eq!(field_for_key(keys, u64::MAX.into()), Some("f"));
-        assert_eq!(field_for_key("", 0), None);
+        let mut cursor = KeyCursor::default();
+        for (number, field) in [
+            (1, None),
+            (3, Some("d")),
+            (0, Some("h")),
+            (-7, Some("g")),
+            (-(1i128 << 64), Some("e")),
+            (u64::MAX.into(), Some("f")),
+        ] {
+            assert_eq!(field_for_key_cursor(keys, &mut cursor, number), field);
+        }
+        assert_eq!(field_for_key_cursor("", &mut KeyCursor::default(), 0), None);
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn repeated_marker_entries_keep_their_first_mapping_as_the_cursor_moves() {
+        let keys = "a=1;b=2;a=3;c=1";
+        let mut cursor = KeyCursor::default();
+        for (field, number) in [("a", 1), ("b", 2), ("a", 1)] {
+            let (mapped, next) = key_for_field_cursor(keys, cursor, field);
+            assert_eq!(mapped, Some(number));
+            cursor = next;
+        }
+        let mut cursor = KeyCursor::default();
+        for (number, name) in [(1, "a"), (2, "b"), (3, "a"), (1, "a")] {
+            assert_eq!(field_for_key_cursor(keys, &mut cursor, number), Some(name));
+        }
     }
 
     #[test]

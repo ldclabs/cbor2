@@ -7,7 +7,7 @@ use serde::ser::{self, Error as _};
 
 use super::{Error, Integer, Value};
 use crate::core::{simple, tag, Decoder, Encoder, Header};
-use crate::ser::{key_for_field_cursor, parse_struct_marker, StructShape, VecWriter};
+use crate::ser::{key_for_field_cursor, parse_struct_marker, KeyCursor, StructShape, VecWriter};
 
 /// The map key ordering used by deterministic encoding.
 ///
@@ -296,7 +296,7 @@ impl Scratch {
     fn take_entries(&mut self, hint: usize) -> Vec<MapEntry> {
         let mut entries = core::mem::take(&mut self.entries);
         entries.clear();
-        entries.reserve(hint.min(1024).saturating_sub(entries.capacity()));
+        entries.reserve(hint.min(1024));
         entries
     }
 
@@ -756,14 +756,14 @@ impl<'a> CanonicalSerializer<'a> {
                 self.out.push(0);
                 CanonicalStruct::Array(CanonicalSeq {
                     ser: self.with_depth(depth),
-                    header_pos: Some(header_pos),
+                    header: ArrayHeader::Deferred(header_pos),
                     count: 0,
                 })
             }
             StructShape::Map => CanonicalStruct::Map {
                 map: self.into_map(len, depth),
                 keys,
-                key_cursor: keys,
+                key_cursor: KeyCursor::default(),
             },
         }
     }
@@ -1060,20 +1060,20 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
     #[inline]
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, crate::ser::Error> {
         let next = self.check_depth()?;
-        let header_pos = match len {
+        let header = match len {
             Some(len) => {
                 Encoder::from(VecWriter(&mut *self.out)).array(Some(len))?;
-                None
+                ArrayHeader::Known(len)
             }
             None => {
                 let pos = self.out.len();
                 self.out.push(0);
-                Some(pos)
+                ArrayHeader::Deferred(pos)
             }
         };
         Ok(CanonicalSeq {
             ser: self.with_depth(next),
-            header_pos,
+            header,
             count: 0,
         })
     }
@@ -1099,7 +1099,7 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
         Encoder::from(VecWriter(&mut *self.out)).array(Some(len))?;
         Ok(CanonicalSeq {
             ser: self.with_depth(depth),
-            header_pos: None,
+            header: ArrayHeader::Known(len),
             count: 0,
         })
     }
@@ -1129,7 +1129,7 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
         enc.array(Some(len))?;
         Ok(CanonicalTupleVariant::Tuple(CanonicalSeq {
             ser: self.with_depth(inner_depth),
-            header_pos: None,
+            header: ArrayHeader::Known(len),
             count: 0,
         }))
     }
@@ -1187,9 +1187,14 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
     }
 }
 
+enum ArrayHeader {
+    Known(usize),
+    Deferred(usize),
+}
+
 struct CanonicalSeq<'a> {
     ser: CanonicalSerializer<'a>,
-    header_pos: Option<usize>,
+    header: ArrayHeader,
     count: usize,
 }
 
@@ -1204,8 +1209,14 @@ impl CanonicalSeq<'_> {
 
     #[inline]
     fn finish(self) -> Result<(), crate::ser::Error> {
-        if let Some(pos) = self.header_pos {
-            patch_definite_header(self.ser.out, pos, 4, self.count);
+        match self.header {
+            ArrayHeader::Known(len) if len != self.count => {
+                return Err(crate::ser::Error::msg(
+                    "array length does not match the number of elements",
+                ));
+            }
+            ArrayHeader::Known(_) => {}
+            ArrayHeader::Deferred(pos) => patch_definite_header(self.ser.out, pos, 4, self.count),
         }
         Ok(())
     }
@@ -1428,7 +1439,7 @@ enum CanonicalStruct<'a> {
     Map {
         map: CanonicalMap<'a>,
         keys: &'static str,
-        key_cursor: &'static str,
+        key_cursor: KeyCursor,
     },
 }
 
@@ -1447,7 +1458,7 @@ impl CanonicalStruct<'_> {
                 key_cursor,
             } => {
                 let key_start = map.arena.len();
-                let (mapped, next) = key_for_field_cursor(keys, key_cursor, key);
+                let (mapped, next) = key_for_field_cursor(keys, *key_cursor, key);
                 *key_cursor = next;
                 match mapped {
                     Some(n) => emit_int(&mut map.arena, n)?,

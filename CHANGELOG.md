@@ -1,6 +1,32 @@
 # Changelog
 
-## [1.2.0] - Unreleased
+## [1.2.1] - Unreleased
+
+### Fixed
+
+* Reject nonzero trailing bits in CDN base64 literals and invalid JSON scalar
+  boundaries in CLI streaming input.
+* Accept entries consumed by flattened maps under `deny_unknown_fields`.
+  Derived records continue to accept field aliases with the 1.2.0 derive
+  interface.
+* Preserve text field names containing key-table delimiters and the first
+  valid mapping in hand-written key tables.
+* Borrow definite byte strings when decoding untagged enums from a slice.
+  Serde visitors requesting an owned byte buffer receive one.
+* Apply the same single-item validation to every `RawValue` constructor,
+  including empty containers at the nesting limit.
+* Reject inconsistent sequence lengths before writing canonical CBOR.
+  Value map visitors also report out-of-order key and value requests.
+
+### Performance
+
+* Encode canonical CBOR directly from serde, reusing map buffers for key
+  ordering. Parse CDN container bodies in place and convert large decimal
+  integers using 19-digit groups.
+* Share buffers when rendering diagnostics and write single-byte CBOR headers
+  directly to the output.
+
+## [1.2.0] - 2026-11-18
 
 ### Changed
 

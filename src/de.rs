@@ -852,7 +852,10 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
                 Err(..) => visitor.visit_i128(x as i128 ^ !0),
             },
 
-            Header::Bytes(len) => self.visit_byte_buf(len, visitor),
+            Header::Bytes(len) => match len.and_then(|n| self.source.borrow_body(n)) {
+                Some(bytes) => visitor.visit_borrowed_bytes(bytes?),
+                None => self.visit_byte_buf(len, visitor),
+            },
             Header::Text(len) => self.visit_string(len, visitor),
 
             Header::Array(len) => self.visit_array(len, visitor),
@@ -1192,12 +1195,11 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         // A `RawValue` captures the next item's bytes without decoding.
-        // Cap the remaining budget so every captured item also satisfies
-        // `RawValue::new` / `validate_slice` without a second validation pass.
         if name == crate::raw::NAME {
-            let limit = self.recurse.min(DEFAULT_RECURSION_LIMIT - 1);
-            let bytes = self.source.capture(limit)?;
-            return visitor.visit_enum(crate::raw::ValidatedRawAccess::new(bytes));
+            let bytes = self
+                .source
+                .capture(self.recurse.min(DEFAULT_RECURSION_LIMIT))?;
+            return visitor.visit_byte_buf(bytes);
         }
         if name == crate::flatten::fields::RAW_ITEM {
             return match self.source.borrow_item(self.recurse) {
@@ -1389,16 +1391,13 @@ impl<'de, S: BorrowSource<'de>> Deserializer<S> {
         visitor.visit_bytes(&self.scratch)
     }
 
-    // Visits a byte string body as an owned buffer, borrowing when possible.
+    // Visits a byte string body as an owned buffer.
     #[inline]
     fn visit_byte_buf<V: de::Visitor<'de>>(
         &mut self,
         len: Option<usize>,
         visitor: V,
     ) -> Result<V::Value, Error> {
-        if let Some(res) = len.and_then(|len| self.source.borrow_body(len)) {
-            return visitor.visit_borrowed_bytes(res?);
-        }
         let mut buffer = Vec::new();
         self.source.bytes_body(len, &mut buffer)?;
         visitor.visit_byte_buf(buffer)
@@ -1446,7 +1445,7 @@ impl<'de, S: BorrowSource<'de>> Deserializer<S> {
                 base: Access { de: me, remaining },
                 pending_value: false,
                 keys,
-                key_cursor: keys,
+                key_cursor: crate::ser::KeyCursor::default(),
             };
             let value = visitor.visit_map(&mut access)?;
             if access.pending_value {
@@ -1511,7 +1510,7 @@ struct ObjectAccess<'a, S> {
     base: Access<'a, S>,
     pending_value: bool,
     keys: &'static str,
-    key_cursor: &'static str,
+    key_cursor: crate::ser::KeyCursor,
 }
 
 #[cfg(feature = "alloc")]

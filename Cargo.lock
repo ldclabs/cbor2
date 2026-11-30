@@ -25,7 +25,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cbor2"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "cbor2-derive",
  "futures-io",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "cbor2-cli"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "cbor2",
  "num-bigint",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "cbor2-derive"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

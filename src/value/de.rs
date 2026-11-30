@@ -642,7 +642,7 @@ fn visit_map_with<'de, const KEYED: bool, V: de::Visitor<'de>>(
         iter: items.iter(),
         pending: None,
         keys,
-        key_cursor: keys,
+        key_cursor: crate::ser::KeyCursor::default(),
         mode,
     };
     let value = visitor.visit_map(&mut access)?;
@@ -683,7 +683,7 @@ struct ValueMapAccess<'a, T, const KEYED: bool = false> {
     iter: T,
     pending: Option<&'a Value>,
     keys: &'static str,
-    key_cursor: &'static str,
+    key_cursor: crate::ser::KeyCursor,
     mode: IdentifierMode,
 }
 
@@ -927,7 +927,7 @@ mod tests {
             iter: pairs.iter(),
             pending: None,
             keys: "",
-            key_cursor: "",
+            key_cursor: crate::ser::KeyCursor::default(),
             mode: IdentifierMode::Placeholder,
         };
         assert_eq!(de::MapAccess::size_hint(&exact), Some(2));
@@ -937,7 +937,7 @@ mod tests {
             iter: pairs.iter().filter(|_| true),
             pending: None,
             keys: "",
-            key_cursor: "",
+            key_cursor: crate::ser::KeyCursor::default(),
             mode: IdentifierMode::Placeholder,
         };
         assert_eq!(de::MapAccess::size_hint(&inexact), None);

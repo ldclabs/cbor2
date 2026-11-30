@@ -779,17 +779,22 @@ fn value_marked_struct_map_access_rejects_invalid_call_order() {
 
 #[test]
 fn raw_value_depth_boundary_matches_validate_slice() {
-    let mut ok_bytes = vec![0x81u8; cbor2::de::DEFAULT_RECURSION_LIMIT - 1];
-    ok_bytes.push(0x01);
-    assert!(cbor2::validate_slice(&ok_bytes).is_ok());
-    let raw: cbor2::RawValue = from_slice(&ok_bytes).unwrap();
-    assert_eq!(raw.as_bytes(), ok_bytes.as_slice());
-    assert!(!raw.to_string().is_empty());
+    for leaf in [0x01, 0x80, 0xa0] {
+        let mut bytes = vec![0x81; cbor2::de::DEFAULT_RECURSION_LIMIT - 1];
+        bytes.push(leaf);
+        let expected = cbor2::RawValue::new(bytes.clone()).unwrap();
+        assert_eq!(from_slice::<cbor2::RawValue>(&bytes).unwrap(), expected);
+        assert_eq!(
+            cbor2::from_reader::<cbor2::RawValue, _>(&bytes[..]).unwrap(),
+            expected
+        );
+        assert!(!expected.to_string().is_empty());
 
-    let mut deep_bytes = vec![0x81u8; cbor2::de::DEFAULT_RECURSION_LIMIT];
-    deep_bytes.push(0x01);
-    assert!(cbor2::validate_slice(&deep_bytes).is_err());
-    assert!(from_slice::<cbor2::RawValue>(&deep_bytes).is_err());
+        bytes.insert(0, 0x81);
+        assert!(cbor2::validate_slice(&bytes).is_err());
+        assert!(from_slice::<cbor2::RawValue>(&bytes).is_err());
+        assert!(cbor2::from_reader::<cbor2::RawValue, _>(&bytes[..]).is_err());
+    }
 }
 
 #[test]

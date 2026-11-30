@@ -3,13 +3,13 @@ use alloc::{vec, vec::Vec};
 use serde::ser::{self, SerializeMap as _, SerializeSeq as _, SerializeTupleVariant as _};
 
 use super::{Error, Integer, Value};
-use crate::ser::StructShape;
+use crate::ser::{KeyCursor, StructShape};
 
 // Struct field keys follow the same COSE-style rule as the streaming
 // serializer: fields named in the container's key table become integer
 // keys.
-fn field_key(keys: &'static str, cursor: &mut &'static str, key: &'static str) -> Value {
-    let (mapped, next) = crate::ser::key_for_field_cursor(keys, cursor, key);
+fn field_key(keys: &'static str, cursor: &mut KeyCursor, key: &'static str) -> Value {
+    let (mapped, next) = crate::ser::key_for_field_cursor(keys, *cursor, key);
     *cursor = next;
     match mapped {
         Some(n) => Value::Integer(Integer::try_from(n).expect("field keys are in range")),
@@ -105,7 +105,7 @@ struct Named<T> {
     data: T,
     tag: Option<Tagged>,
     keys: &'static str,
-    key_cursor: &'static str,
+    key_cursor: KeyCursor,
 }
 
 struct Tagged {
@@ -133,7 +133,7 @@ impl StructFields {
     fn push(
         &mut self,
         keys: &'static str,
-        cursor: &mut &'static str,
+        cursor: &mut KeyCursor,
         key: &'static str,
         value: Value,
     ) {
@@ -153,7 +153,7 @@ impl StructFields {
 struct StructMap {
     data: StructFields,
     keys: &'static str,
-    key_cursor: &'static str,
+    key_cursor: KeyCursor,
     tag: Option<u64>,
 }
 
@@ -310,7 +310,7 @@ impl ser::Serializer for Serializer<()> {
                 _ => None,
             },
             keys: "",
-            key_cursor: "",
+            key_cursor: KeyCursor::default(),
         }))
     }
 
@@ -336,7 +336,7 @@ impl ser::Serializer for Serializer<()> {
                 length,
             ),
             keys,
-            key_cursor: keys,
+            key_cursor: KeyCursor::default(),
             tag: marker.as_ref().and_then(|marker| marker.tag),
         }))
     }
@@ -359,7 +359,7 @@ impl ser::Serializer for Serializer<()> {
             ),
             tag: None,
             keys,
-            key_cursor: keys,
+            key_cursor: KeyCursor::default(),
         }))
     }
 

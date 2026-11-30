@@ -860,6 +860,33 @@ fn flattened_extensions_keep_cbor_values_and_declaration_order() {
 }
 
 #[test]
+fn unkeyed_names_can_contain_key_table_delimiters() {
+    #[derive(Debug, PartialEq, cbor2::Cbor)]
+    struct Record {
+        #[serde(rename = "a=1;b")]
+        text_key: u8,
+        #[cbor(key = 1)]
+        a: u8,
+        #[cbor(key = 2)]
+        b: u8,
+    }
+
+    let record = Record {
+        text_key: 0,
+        a: 1,
+        b: 2,
+    };
+    let expected = cbor2::cbor!({"a=1;b": 0, 1: 1, 2: 2}).unwrap();
+    assert_eq!(
+        cbor2::to_vec(&record).unwrap(),
+        cbor2::to_vec(&expected).unwrap()
+    );
+    assert_eq!(Value::serialized(&record).unwrap(), expected);
+    let canonical = cbor2::to_canonical_vec(&record).unwrap();
+    assert_eq!(cbor2::from_slice::<Record>(&canonical).unwrap(), record);
+}
+
+#[test]
 fn multiple_flattened_fields_claim_struct_keys_and_borrow_extension_values() {
     #[derive(Debug, PartialEq, Cbor)]
     struct Inner {

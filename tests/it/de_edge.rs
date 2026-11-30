@@ -440,9 +440,9 @@ enum BytesVisit {
 }
 
 #[derive(Debug, PartialEq)]
-struct BytesProbe(BytesVisit);
+struct BytesProbe<const OWNED: bool = false>(BytesVisit);
 
-impl<'de> Deserialize<'de> for BytesProbe {
+impl<'de, const OWNED: bool> Deserialize<'de> for BytesProbe<OWNED> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct V;
 
@@ -475,7 +475,12 @@ impl<'de> Deserialize<'de> for BytesProbe {
             }
         }
 
-        deserializer.deserialize_bytes(V).map(BytesProbe)
+        if OWNED {
+            deserializer.deserialize_byte_buf(V)
+        } else {
+            deserializer.deserialize_bytes(V)
+        }
+        .map(Self)
     }
 }
 
@@ -493,6 +498,21 @@ fn borrowing_entry_points() {
         de::<BytesProbe>("8101").unwrap(),
         BytesProbe(BytesVisit::Seq(vec![1]))
     );
+}
+
+#[test]
+fn byte_buf_entry_point_delivers_owned_bytes() {
+    for bytes in [&[0x41, 1][..], &[0x5f, 0x41, 1, 0xff]] {
+        let expected = BytesProbe(BytesVisit::ByteBuf(vec![1]));
+        assert_eq!(
+            cbor2::from_slice::<BytesProbe<true>>(bytes).unwrap(),
+            expected
+        );
+        assert_eq!(
+            cbor2::from_reader::<BytesProbe<true>, _>(bytes).unwrap(),
+            expected
+        );
+    }
 }
 
 #[derive(Debug, PartialEq, Deserialize)]

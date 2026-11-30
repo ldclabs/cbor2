@@ -62,16 +62,22 @@ fn optional_raw_values_capture_exactly() {
 
 #[test]
 fn constructors_enforce_well_formedness() {
-    struct IncompletePair;
-    impl Serialize for IncompletePair {
+    struct MiscountedTuple(usize);
+    impl Serialize for MiscountedTuple {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             use serde::ser::SerializeTuple;
-            let mut tuple = serializer.serialize_tuple(2)?;
+            let mut tuple = serializer.serialize_tuple(self.0)?;
             tuple.serialize_element(&1u8)?;
             tuple.end()
         }
     }
-    assert!(RawValue::serialized(&IncompletePair).is_err());
+    for declared_len in [0, 2] {
+        let tuple = MiscountedTuple(declared_len);
+        assert!(RawValue::serialized(&tuple).is_err());
+        let mut output = Vec::new();
+        assert!(cbor2::to_canonical_writer(&tuple, &mut output).is_err());
+        assert!(output.is_empty());
+    }
 
     assert!(RawValue::new(hex::decode("01").unwrap()).is_ok());
     // Truncated, trailing data, lone break and invalid UTF-8 all fail.
