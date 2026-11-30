@@ -1,7 +1,7 @@
 //! Differential checks: independent implementations of the same contract
 //! must agree on every input.
 
-use cbor2::Value;
+use cbor2::{KeyOrder, Value};
 
 use crate::util::block_on;
 
@@ -212,17 +212,23 @@ fn crosscheck_decoders_and_encoders_on_generated_items() {
             assert!(same(&value, &cbor2::from_slice(&bytes).unwrap()), "{text}");
         }
 
-        // Both canonical encoders agree, and their output is a fixed point.
-        let direct = cbor2::to_canonical_vec(&value);
-        let mut sorted = value.clone();
-        let transformed = sorted
-            .canonicalize()
-            .map(|()| cbor2::to_vec(&sorted).unwrap());
-        assert_eq!(direct.is_ok(), transformed.is_ok(), "{input:x?}");
-        if let (Ok(direct), Ok(transformed)) = (direct, transformed) {
-            assert_eq!(direct, transformed, "{input:x?}");
-            let again: Value = cbor2::from_slice(&direct).unwrap();
-            assert_eq!(cbor2::to_canonical_vec(&again).unwrap(), direct);
+        // The streaming and dynamic canonical encoders agree in both key
+        // orders, and their output is a fixed point.
+        let modeled = |mut value: Value, order: KeyOrder| -> Option<Vec<u8>> {
+            value.canonicalize_with(order).ok()?;
+            Some(cbor2::to_vec(&value).unwrap())
+        };
+        for order in [KeyOrder::Bytewise, KeyOrder::LengthFirst] {
+            let direct = cbor2::to_canonical_vec_with(&value, order).ok();
+            assert_eq!(
+                direct,
+                modeled(value.clone(), order),
+                "{order:?} {input:x?}"
+            );
+            if let Some(direct) = direct {
+                let again: Value = cbor2::from_slice(&direct).unwrap();
+                assert_eq!(cbor2::to_canonical_vec_with(&again, order).unwrap(), direct);
+            }
         }
 
         let encoded = cbor2::to_vec(&value).unwrap();
@@ -234,6 +240,16 @@ fn crosscheck_decoders_and_encoders_on_generated_items() {
         if valid {
             let raw: cbor2::RawValue = cbor2::from_slice(&input).unwrap();
             assert_eq!(raw.as_bytes(), &input[..]);
+            // Raw items are canonicalized from their wire bytes; the dynamic
+            // model of the same item, which keeps undefined, must agree.
+            let model = Value::serialized(&raw).ok();
+            for order in [KeyOrder::Bytewise, KeyOrder::LengthFirst] {
+                assert_eq!(
+                    cbor2::to_canonical_vec_with(&raw, order).ok(),
+                    model.clone().and_then(|value| modeled(value, order)),
+                    "raw {order:?} {input:x?}"
+                );
+            }
         }
     }
 }

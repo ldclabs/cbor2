@@ -1,11 +1,10 @@
 # Changelog
 
-## [1.2.1] - Unreleased
+## [1.2.1] - 2026-12-01
 
 ### Fixed
 
-* Reject nonzero trailing bits in CDN base64 literals and invalid JSON scalar
-  boundaries in CLI streaming input.
+* Reject nonzero trailing bits in CDN base64 literals.
 * Accept entries consumed by flattened maps under `deny_unknown_fields`.
   Derived records continue to accept field aliases with the 1.2.0 derive
   interface.
