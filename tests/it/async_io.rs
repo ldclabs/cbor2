@@ -24,6 +24,12 @@ impl Cursor {
 }
 
 impl AsyncRead for Cursor {
+    async fn read_some(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = buf.len().min(self.data.len() - self.pos);
+        self.read_exact(&mut buf[..n]).await?;
+        Ok(n)
+    }
+
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), std::io::Error> {
         self.reads += 1;
         let end = self.pos + buf.len();
@@ -52,6 +58,124 @@ impl AsyncWrite for Sink {
         self.flushed = true;
         Ok(())
     }
+}
+
+#[test]
+fn malformed_prefixes_fail_without_waiting_for_the_rest_of_the_container() {
+    // No EOF: a read that waits for more bytes would never complete.
+    struct Open<'a>(&'a [u8]);
+    impl AsyncRead for Open<'_> {
+        async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+            if buf.len() > self.0.len() {
+                return std::future::pending().await;
+            }
+            std::io::Read::read_exact(&mut self.0, buf)
+        }
+    }
+    struct OpenBatched<'a>(&'a [u8]);
+    impl AsyncRead for OpenBatched<'_> {
+        async fn read_some(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return std::future::pending().await;
+            }
+            let n = buf.len().min(self.0.len());
+            std::io::Read::read_exact(&mut self.0, &mut buf[..n])?;
+            Ok(n)
+        }
+
+        async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+            if buf.len() > self.0.len() {
+                return std::future::pending().await;
+            }
+            std::io::Read::read_exact(&mut self.0, buf)
+        }
+    }
+    for prefix in [0x99, 0xb9] {
+        let bytes = [prefix, 4, 0, 0xff];
+        assert!(matches!(
+            block_on(async_io::read_item(&mut Open(&bytes))),
+            Err(cbor2::de::Error::Syntax(3))
+        ));
+        assert!(matches!(
+            block_on(async_io::read_item(&mut OpenBatched(&bytes))),
+            Err(cbor2::de::Error::Syntax(3))
+        ));
+        let mut bytes = vec![prefix, 4, 0];
+        bytes.extend([0x81; cbor2::de::DEFAULT_RECURSION_LIMIT + 1]);
+        assert!(matches!(
+            block_on(async_io::read_item(&mut Open(&bytes))),
+            Err(cbor2::de::Error::RecursionLimitExceeded)
+        ));
+        assert!(matches!(
+            block_on(async_io::read_item(&mut OpenBatched(&bytes))),
+            Err(cbor2::de::Error::RecursionLimitExceeded)
+        ));
+    }
+    // A break at the depth limit inside a definite container matches
+    // validate_slice's RecursionLimitExceeded rather than Syntax.
+    let mut at_limit = vec![0x81; cbor2::de::DEFAULT_RECURSION_LIMIT];
+    at_limit.push(0xff);
+    assert!(matches!(
+        cbor2::validate_slice(&at_limit),
+        Err(cbor2::de::Error::RecursionLimitExceeded)
+    ));
+    assert!(matches!(
+        block_on(async_io::read_item(&mut Open(&at_limit))),
+        Err(cbor2::de::Error::RecursionLimitExceeded)
+    ));
+    assert!(matches!(
+        block_on(async_io::read_item(&mut OpenBatched(&at_limit))),
+        Err(cbor2::de::Error::RecursionLimitExceeded)
+    ));
+}
+
+#[test]
+fn default_read_some_returns_zero_at_eof() {
+    struct ExactOnly<'a>(&'a [u8]);
+    impl AsyncRead for ExactOnly<'_> {
+        async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+            std::io::Read::read_exact(&mut self.0, buf)
+        }
+    }
+    let mut reader = ExactOnly(&[0x2a]);
+    let mut buf = [0u8; 4];
+    assert_eq!(block_on(reader.read_some(&mut buf)).unwrap(), 1);
+    assert_eq!(buf[0], 0x2a);
+    assert_eq!(block_on(reader.read_some(&mut buf)).unwrap(), 0);
+}
+
+#[test]
+fn size_limits_account_for_all_outstanding_members() {
+    for (prefix, limit) in [
+        (&[0x99, 0x40, 0][..], 8192),
+        (&[0xb9, 0x20, 0][..], 8192),
+        // The inner array fits by itself, but the outer array needs another item.
+        (&[0x82, 0x83][..], 5),
+        (&[0xa1, 0x43][..], 5),
+        // Indefinite containers also reserve their closing break (and value for map keys).
+        (&[0x9f, 0x43][..], 5),
+        (&[0x5f, 0x43][..], 5),
+        (&[0xbf, 0x01][..], 3),
+        (&[0x82, 0x9f, 0x9f][..], 5),
+    ] {
+        let mut reader = Cursor::new(prefix.to_vec());
+        let result = block_on(async_io::read_item_with_limit(&mut reader, limit));
+        assert!(
+            matches!(result, Err(cbor2::de::Error::Semantic(Some(pos), _)) if pos == prefix.len()),
+            "{prefix:x?}: {result:?}"
+        );
+        assert_eq!(reader.pos, prefix.len());
+    }
+}
+
+#[test]
+fn unbounded_truncated_string_retains_the_io_error() {
+    let mut bytes = vec![0x40 | if usize::BITS == 64 { 27 } else { 26 }];
+    bytes.extend(usize::MAX.to_be_bytes());
+    let result = block_on(async_io::read_item(&mut Cursor::new(bytes)));
+    assert!(
+        matches!(result, Err(cbor2::de::Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
 }
 
 #[test]

@@ -51,6 +51,32 @@ fn raw_canonical_maps_reuse_scratch_between_siblings() {
 }
 
 #[test]
+fn value_canonicalize_reuses_scratch_between_siblings() {
+    let mut value = cbor2::Value::Array(
+        (0..256)
+            .map(|_| cbor2::cbor!({ "a": 1, "b": 2 }).unwrap())
+            .collect(),
+    );
+    let (_, (calls, _)) = measured(|| value.canonicalize().unwrap());
+    // Plans vector growth plus one set of map scratch buffers, independent of
+    // the number of sibling maps.
+    assert!(calls < 24, "{calls} allocations");
+}
+
+#[test]
+fn padded_small_bignum_diagnostic_skips_decimal_vec() {
+    use std::fmt::Write as _;
+
+    let mut payload = vec![0u8; 64];
+    payload.push(42);
+    let value = cbor2::Value::Tag(2, Box::new(cbor2::Value::Bytes(payload)));
+    let mut out = String::with_capacity(16);
+    let (_, counts) = measured(|| write!(&mut out, "{value}").unwrap());
+    assert_eq!(out, "42");
+    assert_eq!(counts, (0, 0));
+}
+
+#[test]
 fn raw_writes_and_sizing_do_not_allocate() {
     let payload = vec![0x55u8; 1024 * 1024];
     let raw = cbor2::RawValue::serialized(serde_bytes::Bytes::new(&payload)).unwrap();

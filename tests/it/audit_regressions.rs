@@ -207,6 +207,82 @@ fn canonical_error_does_not_erase_map() {
 }
 
 #[test]
+fn serializers_reject_incorrect_container_and_tag_lengths() {
+    struct Bad(&'static str, usize, usize);
+    impl serde::Serialize for Bad {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::*;
+            let Self(kind, len, actual) = *self;
+            macro_rules! emit {
+                ($container:expr, $method:ident($($arg:expr),*)) => {{
+                    let mut container = $container?;
+                    for _ in 0..actual {
+                        container.$method($($arg),*)?;
+                    }
+                    container.end()
+                }};
+            }
+            match kind {
+                "seq" => emit!(serializer.serialize_seq(Some(len)), serialize_element(&1u8)),
+                "tuple" => emit!(serializer.serialize_tuple(len), serialize_element(&1u8)),
+                "tuple_struct" => emit!(
+                    serializer.serialize_tuple_struct("T", len),
+                    serialize_field(&1u8)
+                ),
+                "tuple_variant" => emit!(
+                    serializer.serialize_tuple_variant("E", 0, "V", len),
+                    serialize_field(&1u8)
+                ),
+                "map" => emit!(
+                    serializer.serialize_map(Some(len)),
+                    serialize_entry(&1u8, &2u8)
+                ),
+                "struct" => emit!(
+                    serializer.serialize_struct("T", len),
+                    serialize_field("k", &1u8)
+                ),
+                "struct_variant" => emit!(
+                    serializer.serialize_struct_variant("E", 0, "V", len),
+                    serialize_field("k", &1u8)
+                ),
+                "tag" => emit!(
+                    serializer.serialize_tuple_variant("@@TAG@@", 1, "@@TAGGED@@", len),
+                    serialize_field(&1u8)
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+    let check = |v: Bad| {
+        assert!(cbor2::to_vec(&v).is_err(), "{}", v.0);
+        assert!(cbor2::to_writer(&v, &mut Vec::<u8>::new()).is_err());
+        assert!(cbor2::to_slice(&v, &mut [0; 64]).is_err());
+        assert!(cbor2::serialized_size(&v).is_err());
+        assert!(Value::serialized(&v).is_err());
+        let mut out = vec![42];
+        assert!(cbor2::to_canonical_writer(&v, &mut out).is_err());
+        assert_eq!(out, [42]);
+    };
+    for kind in [
+        "seq",
+        "tuple",
+        "tuple_struct",
+        "tuple_variant",
+        "map",
+        "struct",
+        "struct_variant",
+    ] {
+        for declared in [0, 2] {
+            check(Bad(kind, declared, 1));
+        }
+    }
+    for actual in [0, 1, 3] {
+        check(Bad("tag", 2, actual));
+        check(Bad("tag", actual, 2));
+    }
+}
+
+#[test]
 fn map_serializers_reject_unpaired_keys_and_values() {
     struct Invalid(&'static str);
     impl serde::Serialize for Invalid {

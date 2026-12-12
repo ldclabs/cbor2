@@ -366,7 +366,7 @@ pub(crate) fn key_for_field_cursor(
     mut cursor: KeyCursor,
     field: &str,
 ) -> (Option<i128>, KeyCursor) {
-    if keys.is_empty() || field.contains(['=', ';']) {
+    if keys.is_empty() || field.bytes().any(|b| matches!(b, b'=' | b';')) {
         return (None, cursor);
     }
     let bit = KeyCursor::bit(field.as_bytes());
@@ -758,7 +758,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             self.0.reserve(hint.saturating_add(9));
         }
         self.0.array(length)?;
-        Ok(CollectionSerializer::new(self, length.is_none()))
+        Ok(CollectionSerializer::new(self, length))
     }
 
     #[inline]
@@ -787,22 +787,25 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
         length: usize,
     ) -> Result<Self::SerializeTupleVariant, Error> {
         if name == crate::tag::NAME && variant == crate::tag::TAGGED {
+            if length != 2 {
+                return Err(Error::msg("invalid tag input"));
+            }
             return Ok(CollectionSerializer {
                 pending: Pending::Tag,
-                ..CollectionSerializer::new(self, false)
+                ..CollectionSerializer::new(self, Some(length))
             });
         }
 
         self.0.map(Some(1))?;
         self.serialize_str(variant)?;
         self.0.array(Some(length))?;
-        Ok(CollectionSerializer::new(self, false))
+        Ok(CollectionSerializer::new(self, Some(length)))
     }
 
     #[inline]
     fn serialize_map(self, length: Option<usize>) -> Result<Self::SerializeMap, Error> {
         self.0.map(length)?;
-        Ok(CollectionSerializer::new(self, length.is_none()))
+        Ok(CollectionSerializer::new(self, length))
     }
 
     #[inline(always)]
@@ -829,7 +832,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
         Ok(CollectionSerializer {
             shape,
             keys,
-            ..CollectionSerializer::new(self, false)
+            ..CollectionSerializer::new(self, Some(length))
         })
     }
 
@@ -854,7 +857,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
         Ok(CollectionSerializer {
             shape,
             keys,
-            ..CollectionSerializer::new(self, false)
+            ..CollectionSerializer::new(self, Some(length))
         })
     }
 
@@ -952,6 +955,8 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
     }
 }
 
+pub(crate) const BAD_LENGTH: &str = "container length does not match the number of entries";
+
 enum Pending {
     None,
     Tag,
@@ -961,7 +966,7 @@ enum Pending {
 /// The serializer for CBOR arrays and maps.
 pub struct CollectionSerializer<'a, W> {
     encoder: &'a mut Serializer<W>,
-    ending: bool,
+    remaining: Option<usize>,
     pending: Pending,
     // Structs may be marker-switched from maps to field-order arrays.
     shape: StructShape,
@@ -974,10 +979,10 @@ pub struct CollectionSerializer<'a, W> {
 
 impl<'a, W: Write> CollectionSerializer<'a, W> {
     #[inline(always)]
-    fn new(encoder: &'a mut Serializer<W>, ending: bool) -> Self {
+    fn new(encoder: &'a mut Serializer<W>, remaining: Option<usize>) -> Self {
         Self {
             encoder,
-            ending,
+            remaining,
             pending: Pending::None,
             shape: StructShape::Map,
             keys: "",
@@ -985,12 +990,23 @@ impl<'a, W: Write> CollectionSerializer<'a, W> {
         }
     }
 
+    // A map consumes a slot at its key. Pending::MapValue also requires the
+    // matching value before end. A tag consumes exactly two tuple fields.
     #[inline]
-    fn end_inner(self) -> Result<(), Error> {
-        if self.ending {
-            self.encoder.0.push(Header::Break)?;
+    fn slot(&mut self) -> Result<(), Error> {
+        if let Some(n) = &mut self.remaining {
+            *n = n.checked_sub(1).ok_or_else(|| Error::msg(BAD_LENGTH))?;
         }
         Ok(())
+    }
+
+    #[inline]
+    fn end_inner(self) -> Result<(), Error> {
+        match self.remaining {
+            None => Ok(self.encoder.0.push(Header::Break)?),
+            Some(0) => Ok(()),
+            Some(_) => Err(Error::msg(BAD_LENGTH)),
+        }
     }
 }
 
@@ -1000,6 +1016,7 @@ impl<W: Write> ser::SerializeSeq for CollectionSerializer<'_, W> {
 
     #[inline]
     fn serialize_element<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
+        self.slot()?;
         value.serialize(&mut *self.encoder)
     }
 
@@ -1015,6 +1032,7 @@ impl<W: Write> ser::SerializeTuple for CollectionSerializer<'_, W> {
 
     #[inline]
     fn serialize_element<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
+        self.slot()?;
         value.serialize(&mut *self.encoder)
     }
 
@@ -1030,6 +1048,7 @@ impl<W: Write> ser::SerializeTupleStruct for CollectionSerializer<'_, W> {
 
     #[inline]
     fn serialize_field<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
+        self.slot()?;
         value.serialize(&mut *self.encoder)
     }
 
@@ -1045,15 +1064,18 @@ impl<W: Write> ser::SerializeTupleVariant for CollectionSerializer<'_, W> {
 
     #[inline]
     fn serialize_field<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
+        self.slot()?;
         if !matches!(self.pending, Pending::Tag) {
             return value.serialize(&mut *self.encoder);
         }
 
         // The first field of the tag pseudo-variant is the tag number
         // itself; the second is serialized normally.
-        self.pending = Pending::None;
         match value.serialize(crate::tag::TagNumberSerializer) {
-            Ok(x) => Ok(self.encoder.0.tag(x)?),
+            Ok(x) => {
+                self.pending = Pending::None;
+                Ok(self.encoder.0.tag(x)?)
+            }
             Err(..) => Err(Error::msg("expected tag")),
         }
     }
@@ -1076,6 +1098,7 @@ impl<W: Write> ser::SerializeMap for CollectionSerializer<'_, W> {
         if matches!(self.pending, Pending::MapValue) {
             return Err(Error::msg(MISSING_MAP_VALUE));
         }
+        self.slot()?;
         key.serialize(&mut *self.encoder)?;
         self.pending = Pending::MapValue;
         Ok(())
@@ -1110,6 +1133,7 @@ impl<W: Write> ser::SerializeStruct for CollectionSerializer<'_, W> {
         key: &'static str,
         value: &U,
     ) -> Result<(), Error> {
+        self.slot()?;
         if self.shape == StructShape::Map {
             if self.keys.is_empty() {
                 self.encoder.0.text(key)?;

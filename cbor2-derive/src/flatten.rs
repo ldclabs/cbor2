@@ -32,9 +32,13 @@ pub(super) fn fields(
         })
         .collect();
     // A discriminator belongs to the container, including when the first
-    // field is itself flattened. Reserve its name against extension keys.
-    if let Some((name, _)) = &serde.tag {
-        declared_names.push(name.clone());
+    // field is itself flattened. Reserve its name against extension keys
+    // only when the runtime also strips the discriminator on decode.
+    let discriminator = cfg!(feature = "runtime-1-2-2")
+        .then(|| serde.tag.as_ref().map(|(name, _)| name.as_str()))
+        .flatten();
+    if let Some(name) = discriminator {
+        declared_names.push(name.to_owned());
     }
 
     // Container attributes can delegate directly to another type. Apply the
@@ -55,14 +59,12 @@ pub(super) fn fields(
         expansion.serialize = Some(serialize);
     }
     if !transparent && serde.from.is_none() && serde.try_from.is_none() {
-        // A Rust type name cannot start with NUL. Pass the discriminator
-        // through the private shadow name, keeping the 1.2.0 call signature.
-        let name = serde.tag.as_ref().map(|(name, _)| format!("\0{name}"));
         let (helpers, deserialize) = deserialize_fields(
             shadow,
             fields,
             runtime,
-            name.as_deref().unwrap_or(type_name),
+            type_name,
+            discriminator,
             &declared_names,
             serde.deny_unknown_fields,
         );
@@ -77,6 +79,7 @@ fn deserialize_fields(
     fields: &[FieldInfo<'_>],
     runtime: &syn::Ident,
     type_name: &str,
+    discriminator: Option<&str>,
     declared_names: &[String],
     deny_unknown: bool,
 ) -> (TokenStream, TokenStream) {
@@ -120,13 +123,28 @@ fn deserialize_fields(
             }
         }
     }
+    let call = match discriminator {
+        Some(tag) => quote! {
+            ::#runtime::__private::flatten_deserializer_with_tag(
+                deserializer,
+                <Self as ::#runtime::Cbor>::KEYS,
+                &[#(#extension_names),*],
+                #deny_unknown,
+                ::core::option::Option::Some(#tag),
+            )
+        },
+        None => quote! {
+            ::#runtime::__private::flatten_deserializer(
+                deserializer,
+                <Self as ::#runtime::Cbor>::KEYS,
+                &[#(#extension_names),*],
+                #deny_unknown,
+            )
+        },
+    };
     (
         quote!(#fields_shadow),
-        quote! {
-            #fields_ident::deserialize(::#runtime::__private::flatten_deserializer(
-                deserializer, <Self as ::#runtime::Cbor>::KEYS, &[#(#extension_names),*], #deny_unknown,
-            ))
-        },
+        quote!(#fields_ident::deserialize(#call)),
     )
 }
 

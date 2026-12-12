@@ -213,7 +213,8 @@ decoding one way, encoding the other.
 
 CBOR sequences (RFC 8742) are streams of adjacent complete CBOR items.
 Write them by calling [`to_writer`] repeatedly, and read them with
-[`de::Deserializer::into_iter`]:
+[`de::Deserializer::into_iter`] (or [`de::Deserializer::into_raw_iter`] to
+capture each item's exact [`RawValue`] bytes in one validating pass):
 
 ```rust
 let mut stream = Vec::new();
@@ -633,7 +634,9 @@ pub use serde as __serde;
 #[doc(hidden)]
 pub mod __private {
     pub use crate::flatten::fields::{
-        deserializer as flatten_deserializer, serialize as flatten_serialize_fields,
+        deserializer as flatten_deserializer,
+        deserializer_with_tag as flatten_deserializer_with_tag,
+        serialize as flatten_serialize_fields,
     };
     pub use crate::flatten::{deserialize as flatten_deserialize, serialize as flatten_serialize};
     use alloc::string::String;

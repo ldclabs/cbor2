@@ -632,6 +632,14 @@ pub(crate) fn write_bignum<W: core::fmt::Write>(
         return write_tagged_bytes(out, tag_number, payload);
     }
 
+    // Strip leading zero padding so small padded bignums hit the u128 fast
+    // path and large ones skip redundant leading zero chunks.
+    let first = payload
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(payload.len());
+    let payload = &payload[first..];
+
     // Tag 3 represents -1-n. Apply the extra unit to the magnitude, even
     // when the final word or the entire u128 overflows.
     let negative = tag_number == tag::BIGNEG;

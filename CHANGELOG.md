@@ -1,25 +1,36 @@
 # Changelog
 
-## [Unreleased]
+## [1.2.2] - 2026-12-12
 
 ### Fixed
 
-* Keep a serde struct discriminator out of flattened CBOR extensions.
-  Reject duplicate discriminators and extension entries that reuse the name.
-* Reject unpaired map keys and values from custom serializers in ordinary,
+* Keep a serde struct discriminator out of flattened CBOR extensions without
+  altering visitor expectations. Reject duplicate discriminators and extension
+  entries that reuse the name.
+* Reject unpaired map keys/values, mismatched definite container counts and
+  malformed `@@TAG@@` inputs from custom serializers across ordinary,
   deterministic and dynamic encoders.
+* Enforce exact recursion-limit boundaries across `Deserializer::into_raw_iter`,
+  nested `RawValue` capture and async framing, and account for all outstanding
+  container bytes in bounded async reads without blocking on unverified elements.
 
 ### Added
 
-* `Deserializer::into_raw_iter` captures exact CBOR sequence items with one
-  validation pass each. The CLI uses it for diagnostic output.
+* `Deserializer::into_raw_iter` (returning `de::RawIter`) captures exact CBOR
+  sequence items with one validation pass each. `de::Iter`, `de::SliceIter` and
+  `de::RawIter` implement `FusedIterator`. The CLI uses `into_raw_iter` for
+  diagnostic output.
+* `async_io::AsyncRead::read_some` lets async transports return available bytes
+  for definite-container batching without waiting for later unverified members.
 
 ### Performance
 
-* Batch bounded async reads in definite containers and scan runs of scalars
-  directly on slices. Speed up integer label lookup in declaration order.
-* Reuse canonical map buffers for raw items and copy sorted map bodies in
-  one operation. Format bignums in groups of nine decimal digits.
+* Batch available async reads in definite containers via `AsyncRead::read_some`
+  and scan runs of scalars directly on slices. Speed up integer label lookup in
+  declaration order.
+* Reuse canonical map buffers for raw items and `Value::canonicalize`, copy
+  sorted map bodies in one operation, and format bignums in groups of nine
+  decimal digits with leading-zero stripping.
 
 ## [1.2.1] - 2026-12-01
 

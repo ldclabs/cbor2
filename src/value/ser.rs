@@ -144,6 +144,12 @@ impl StructFields {
             Self::Array(items) => items.push(value),
         }
     }
+    fn len(&self) -> usize {
+        match self {
+            Self::Map(v) => v.len(),
+            Self::Array(v) => v.len(),
+        }
+    }
     fn into_value(self) -> Value {
         match self {
             Self::Map(items) => Value::Map(items),
@@ -165,7 +171,27 @@ struct TaggedArray {
     tag: Option<u64>,
 }
 
-struct Serializer<T>(T);
+// The optional length is the count promised by the caller, independent
+// of any Vec growth or capacity hint.
+struct Serializer<T>(T, Option<usize>);
+
+impl<T> Serializer<T> {
+    #[inline]
+    fn check_push(&self, actual: usize) -> Result<(), Error> {
+        if self.1.is_some_and(|n| actual >= n) {
+            return Err(Error::custom(crate::ser::BAD_LENGTH));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_len(&self, actual: usize) -> Result<(), Error> {
+        if self.1.is_some_and(|n| n != actual) {
+            return Err(Error::custom(crate::ser::BAD_LENGTH));
+        }
+        Ok(())
+    }
+}
 
 impl ser::Serializer for Serializer<()> {
     type Ok = Value;
@@ -272,7 +298,7 @@ impl ser::Serializer for Serializer<()> {
 
     #[inline]
     fn serialize_seq(self, length: Option<usize>) -> Result<Self::SerializeSeq, Error> {
-        Ok(Serializer(Vec::with_capacity(length.unwrap_or(0))))
+        Ok(Serializer(Vec::with_capacity(length.unwrap_or(0)), length))
     }
 
     #[inline]
@@ -286,10 +312,13 @@ impl ser::Serializer for Serializer<()> {
         name: &'static str,
         length: usize,
     ) -> Result<Self::SerializeTupleStruct, Error> {
-        Ok(Serializer(TaggedArray {
-            data: Vec::with_capacity(length),
-            tag: crate::ser::parse_struct_marker(name).and_then(|marker| marker.tag),
-        }))
+        Ok(Serializer(
+            TaggedArray {
+                data: Vec::with_capacity(length),
+                tag: crate::ser::parse_struct_marker(name).and_then(|marker| marker.tag),
+            },
+            Some(length),
+        ))
     }
 
     #[inline]
@@ -300,28 +329,38 @@ impl ser::Serializer for Serializer<()> {
         variant: &'static str,
         length: usize,
     ) -> Result<Self::SerializeTupleVariant, Error> {
-        Ok(Serializer(Named {
-            name: variant,
-            data: Vec::with_capacity(length),
-            tag: match (name, variant) {
-                (crate::tag::NAME, crate::tag::TAGGED) => Some(Tagged {
+        let is_tag = (name, variant) == (crate::tag::NAME, crate::tag::TAGGED);
+        if is_tag && length != 2 {
+            return Err(Error::custom("invalid tag input"));
+        }
+        Ok(Serializer(
+            Named {
+                name: variant,
+                data: if is_tag {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(length)
+                },
+                tag: is_tag.then_some(Tagged {
                     tag: None,
                     val: None,
                 }),
-
-                _ => None,
+                keys: "",
+                key_cursor: KeyCursor::default(),
             },
-            keys: "",
-            key_cursor: KeyCursor::default(),
-        }))
+            Some(length),
+        ))
     }
 
     #[inline]
     fn serialize_map(self, length: Option<usize>) -> Result<Self::SerializeMap, Error> {
-        Ok(Serializer(Map {
-            data: Vec::with_capacity(length.unwrap_or(0)),
-            temp: None,
-        }))
+        Ok(Serializer(
+            Map {
+                data: Vec::with_capacity(length.unwrap_or(0)),
+                temp: None,
+            },
+            length,
+        ))
     }
 
     #[inline]
@@ -332,15 +371,18 @@ impl ser::Serializer for Serializer<()> {
     ) -> Result<Self::SerializeStruct, Error> {
         let marker = crate::ser::parse_struct_marker(name);
         let keys = marker.as_ref().map_or("", |marker| marker.keys);
-        Ok(Serializer(StructMap {
-            data: StructFields::new(
-                marker.as_ref().map_or(StructShape::Map, |m| m.shape),
-                length,
-            ),
-            keys,
-            key_cursor: KeyCursor::default(),
-            tag: marker.as_ref().and_then(|marker| marker.tag),
-        }))
+        Ok(Serializer(
+            StructMap {
+                data: StructFields::new(
+                    marker.as_ref().map_or(StructShape::Map, |m| m.shape),
+                    length,
+                ),
+                keys,
+                key_cursor: KeyCursor::default(),
+                tag: marker.as_ref().and_then(|marker| marker.tag),
+            },
+            Some(length),
+        ))
     }
 
     #[inline]
@@ -353,16 +395,19 @@ impl ser::Serializer for Serializer<()> {
     ) -> Result<Self::SerializeStructVariant, Error> {
         let marker = crate::ser::parse_struct_marker(name);
         let keys = marker.as_ref().map_or("", |marker| marker.keys);
-        Ok(Serializer(Named {
-            name: variant,
-            data: StructFields::new(
-                marker.as_ref().map_or(StructShape::Map, |m| m.shape),
-                length,
-            ),
-            tag: None,
-            keys,
-            key_cursor: KeyCursor::default(),
-        }))
+        Ok(Serializer(
+            Named {
+                name: variant,
+                data: StructFields::new(
+                    marker.as_ref().map_or(StructShape::Map, |m| m.shape),
+                    length,
+                ),
+                tag: None,
+                keys,
+                key_cursor: KeyCursor::default(),
+            },
+            Some(length),
+        ))
     }
 
     #[inline]
@@ -377,12 +422,14 @@ impl ser::SerializeSeq for Serializer<Vec<Value>> {
 
     #[inline]
     fn serialize_element<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
+        self.check_push(self.0.len())?;
         self.0.push(Value::serialized(value)?);
         Ok(())
     }
 
     #[inline]
     fn end(self) -> Result<Value, Error> {
+        self.check_len(self.0.len())?;
         Ok(self.0.into())
     }
 }
@@ -393,12 +440,14 @@ impl ser::SerializeTuple for Serializer<Vec<Value>> {
 
     #[inline]
     fn serialize_element<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
+        self.check_push(self.0.len())?;
         self.0.push(Value::serialized(value)?);
         Ok(())
     }
 
     #[inline]
     fn end(self) -> Result<Value, Error> {
+        self.check_len(self.0.len())?;
         Ok(self.0.into())
     }
 }
@@ -409,12 +458,14 @@ impl ser::SerializeTupleStruct for Serializer<TaggedArray> {
 
     #[inline]
     fn serialize_field<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
+        self.check_push(self.0.data.len())?;
         self.0.data.push(Value::serialized(value)?);
         Ok(())
     }
 
     #[inline]
     fn end(self) -> Result<Value, Error> {
+        self.check_len(self.0.data.len())?;
         Ok(apply_tag(self.0.tag, self.0.data.into()))
     }
 }
@@ -425,6 +476,7 @@ impl ser::SerializeTupleVariant for Serializer<Named<Vec<Value>>> {
 
     #[inline]
     fn serialize_field<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
+        let limit = self.1;
         match self.0.tag.as_mut() {
             Some(tag) => match tag.tag {
                 None => match value.serialize(crate::tag::TagNumberSerializer) {
@@ -432,10 +484,16 @@ impl ser::SerializeTupleVariant for Serializer<Named<Vec<Value>>> {
                     Err(..) => return Err(ser::Error::custom("expected tag")),
                 },
 
-                Some(..) => tag.val = Some(Value::serialized(value)?),
+                Some(_) if tag.val.is_some() => return Err(Error::custom("invalid tag input")),
+                Some(_) => tag.val = Some(Value::serialized(value)?),
             },
 
-            None => self.0.data.push(Value::serialized(value)?),
+            None => {
+                if limit.is_some_and(|n| self.0.data.len() >= n) {
+                    return Err(Error::custom(crate::ser::BAD_LENGTH));
+                }
+                self.0.data.push(Value::serialized(value)?);
+            }
         }
 
         Ok(())
@@ -443,6 +501,9 @@ impl ser::SerializeTupleVariant for Serializer<Named<Vec<Value>>> {
 
     #[inline]
     fn end(self) -> Result<Value, Error> {
+        if self.0.tag.is_none() {
+            self.check_len(self.0.data.len())?;
+        }
         Ok(match self.0.tag {
             Some(Tagged {
                 tag: Some(t),
@@ -463,6 +524,7 @@ impl ser::SerializeMap for Serializer<Map> {
         if self.0.temp.is_some() {
             return Err(ser::Error::custom(crate::ser::MISSING_MAP_VALUE));
         }
+        self.check_push(self.0.data.len())?;
         self.0.temp = Some(Value::serialized(key)?);
         Ok(())
     }
@@ -487,6 +549,7 @@ impl ser::SerializeMap for Serializer<Map> {
         if self.0.temp.is_some() {
             return Err(ser::Error::custom(crate::ser::MISSING_MAP_VALUE));
         }
+        self.check_len(self.0.data.len())?;
         Ok(self.0.data.into())
     }
 }
@@ -501,6 +564,7 @@ impl ser::SerializeStruct for Serializer<StructMap> {
         key: &'static str,
         value: &U,
     ) -> Result<(), Error> {
+        self.check_push(self.0.data.len())?;
         let value = Value::serialized(value)?;
         self.0
             .data
@@ -510,6 +574,7 @@ impl ser::SerializeStruct for Serializer<StructMap> {
 
     #[inline]
     fn end(self) -> Result<Value, Error> {
+        self.check_len(self.0.data.len())?;
         Ok(apply_tag(self.0.tag, self.0.data.into_value()))
     }
 }
@@ -524,6 +589,7 @@ impl ser::SerializeStructVariant for Serializer<Named<StructFields>> {
         key: &'static str,
         value: &U,
     ) -> Result<(), Error> {
+        self.check_push(self.0.data.len())?;
         let value = Value::serialized(value)?;
         self.0
             .data
@@ -533,6 +599,7 @@ impl ser::SerializeStructVariant for Serializer<Named<StructFields>> {
 
     #[inline]
     fn end(self) -> Result<Value, Error> {
+        self.check_len(self.0.data.len())?;
         let value = self.0.data.into_value();
         Ok(vec![(self.0.name.into(), value)].into())
     }
@@ -562,6 +629,6 @@ impl Value {
     /// ```
     #[inline]
     pub fn serialized<T: ?Sized + ser::Serialize>(value: &T) -> Result<Self, Error> {
-        value.serialize(Serializer(()))
+        value.serialize(Serializer((), None))
     }
 }

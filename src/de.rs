@@ -236,7 +236,7 @@ pub trait Source: sealed::Sealed {
     // validating that it is well-formed (including text UTF-8). Used by
     // `RawValue`.
     #[doc(hidden)]
-    fn capture(&mut self, recurse: usize) -> Result<Vec<u8>, Error>;
+    fn capture(&mut self, recurse: usize, leaf_at_limit: bool) -> Result<Vec<u8>, Error>;
 }
 
 /// A [`Source`] that can borrow definite-length string bodies directly from
@@ -351,7 +351,7 @@ impl<R: Read> Source for ReaderSource<R> {
         validate_item::<_, true>(&mut ReaderScan(&mut self.decoder, &mut scratch), recurse)
     }
 
-    fn capture(&mut self, recurse: usize) -> Result<Vec<u8>, Error> {
+    fn capture(&mut self, recurse: usize, leaf_at_limit: bool) -> Result<Vec<u8>, Error> {
         let mut record = Vec::new();
         if self.decoder.has_pushback() {
             let (raw, raw_len) = &self.last_header;
@@ -359,7 +359,11 @@ impl<R: Read> Source for ReaderSource<R> {
         }
         self.decoder.reader_mut().record = Some(record);
         let mut scratch = [0u8; SKIP_CHUNK];
-        let result = validate_capture(&mut ReaderScan(&mut self.decoder, &mut scratch), recurse);
+        let result = validate_capture(
+            &mut ReaderScan(&mut self.decoder, &mut scratch),
+            recurse,
+            leaf_at_limit,
+        );
         let bytes = self.decoder.reader_mut().record.take().unwrap_or_default();
         result.map(|()| bytes)
     }
@@ -476,9 +480,9 @@ impl Source for SliceSource<'_> {
         validate_item::<_, true>(&mut self.0, recurse)
     }
 
-    fn capture(&mut self, recurse: usize) -> Result<Vec<u8>, Error> {
+    fn capture(&mut self, recurse: usize, leaf_at_limit: bool) -> Result<Vec<u8>, Error> {
         let start = self.0.offset();
-        validate_capture(&mut self.0, recurse)?;
+        validate_capture(&mut self.0, recurse, leaf_at_limit)?;
         Ok(self.1[start..self.0.offset()].to_vec())
     }
 }
@@ -663,24 +667,8 @@ impl<S: Source> Deserializer<S> {
     /// assert_eq!(items.next().unwrap().unwrap().as_bytes(), [2]);
     /// assert!(items.next().is_none());
     /// ```
-    pub fn into_raw_iter(mut self) -> impl Iterator<Item = Result<crate::RawValue, Error>> {
-        let mut done = false;
-        core::iter::from_fn(move || {
-            if done {
-                return None;
-            }
-            let start = self.offset();
-            let result = crate::RawValue::capture(&mut self.source, self.recurse);
-            if let Err(err) = &result {
-                done = true;
-                if matches!(err, Error::Io(e) if e.kind() == crate::io::ErrorKind::UnexpectedEof)
-                    && self.offset() == start
-                {
-                    return None;
-                }
-            }
-            Some(result)
-        })
+    pub fn into_raw_iter(self) -> RawIter<S> {
+        RawIter { de: Some(self) }
     }
 
     #[inline]
@@ -726,9 +714,9 @@ impl<S: Source> Deserializer<S> {
         }
     }
 
-    // Captures the wire bytes of the next item; used by `RawValue`.
+    // Captures the wire bytes of the next item; used by flattened extension capture.
     fn capture_item(&mut self) -> Result<Vec<u8>, Error> {
-        self.source.capture(self.recurse)
+        self.source.capture(self.recurse, true)
     }
 
     // Reads the byte string payload following a bignum tag (2 or 3) and
@@ -1258,10 +1246,15 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         // A `RawValue` captures the next item's bytes without decoding.
+        // Intersect the remaining typed budget `(self.recurse, true)` with the
+        // `RawValue` invariant `(DEFAULT_RECURSION_LIMIT, false)`.
         if name == crate::raw::NAME {
-            let bytes = self
-                .source
-                .capture(self.recurse.min(DEFAULT_RECURSION_LIMIT))?;
+            let (limit, leaf_at_limit) = if self.recurse < DEFAULT_RECURSION_LIMIT {
+                (self.recurse, true)
+            } else {
+                (DEFAULT_RECURSION_LIMIT, false)
+            };
+            let bytes = self.source.capture(limit, leaf_at_limit)?;
             return visitor.visit_byte_buf(bytes);
         }
         if name == crate::flatten::fields::RAW_ITEM {
@@ -1869,6 +1862,9 @@ impl<T: de::DeserializeOwned, R: Read> Iterator for Iter<T, R> {
     }
 }
 
+#[cfg(feature = "alloc")]
+impl<T: de::DeserializeOwned, R: Read> core::iter::FusedIterator for Iter<T, R> {}
+
 /// An iterator decoding consecutive top-level items from a byte slice.
 ///
 /// Created by [`Deserializer::into_iter`] on a slice deserializer.
@@ -1897,6 +1893,41 @@ impl<'de, T: de::Deserialize<'de>> Iterator for SliceIter<'de, T> {
         Some(item)
     }
 }
+
+#[cfg(feature = "alloc")]
+impl<'de, T: de::Deserialize<'de>> core::iter::FusedIterator for SliceIter<'de, T> {}
+
+/// An iterator capturing consecutive top-level raw items from a [`Source`].
+///
+/// Created by [`Deserializer::into_raw_iter`].
+#[cfg(feature = "alloc")]
+pub struct RawIter<S> {
+    // `None` once the input is exhausted or an item failed.
+    de: Option<Deserializer<S>>,
+}
+
+#[cfg(feature = "alloc")]
+impl<S: Source> Iterator for RawIter<S> {
+    type Item = Result<crate::RawValue, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let de = self.de.as_mut()?;
+        let start = de.offset();
+        let result = crate::RawValue::capture(&mut de.source, de.recurse);
+        if let Err(err) = &result {
+            let eof = matches!(err, Error::Io(e) if e.kind() == crate::io::ErrorKind::UnexpectedEof)
+                && de.offset() == start;
+            self.de = None;
+            if eof {
+                return None;
+            }
+        }
+        Some(result)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<S: Source> core::iter::FusedIterator for RawIter<S> {}
 
 /// Checks that the input contains exactly one well-formed CBOR item.
 ///
@@ -2046,14 +2077,16 @@ impl ScanSource for Decoder<&[u8]> {
     }
 }
 
-// The default budget counts every item, including scalars. A smaller
-// remaining typed budget also allows a scalar just inside its last wrapper.
 #[cfg(feature = "alloc")]
-fn validate_capture(source: &mut impl ScanSource, depth: usize) -> Result<(), Error> {
-    if depth == DEFAULT_RECURSION_LIMIT {
-        validate_item::<_, false>(source, depth)
-    } else {
+fn validate_capture(
+    source: &mut impl ScanSource,
+    depth: usize,
+    leaf_at_limit: bool,
+) -> Result<(), Error> {
+    if leaf_at_limit {
         validate_item::<_, true>(source, depth)
+    } else {
+        validate_item::<_, false>(source, depth)
     }
 }
 

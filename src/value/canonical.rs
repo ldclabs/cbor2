@@ -88,8 +88,15 @@ impl Value {
     /// On error, this value is left unchanged.
     pub fn canonicalize_with(&mut self, order: KeyOrder) -> Result<(), Error> {
         let mut plans = Vec::new();
-        prepare(self, order, &mut plans, crate::de::DEFAULT_RECURSION_LIMIT)
-            .map_err(Error::custom)?;
+        let mut scratch = Scratch::default();
+        prepare(
+            self,
+            order,
+            &mut plans,
+            &mut scratch,
+            crate::de::DEFAULT_RECURSION_LIMIT,
+        )
+        .map_err(Error::custom)?;
         normalize(self, &mut plans.into_iter());
         Ok(())
     }
@@ -99,6 +106,7 @@ fn prepare(
     value: &Value,
     order: KeyOrder,
     plans: &mut Vec<Vec<usize>>,
+    scratch: &mut Scratch,
     depth: usize,
 ) -> Result<(), crate::ser::Error> {
     if depth == 0 {
@@ -107,25 +115,24 @@ fn prepare(
     match value {
         Value::Array(items) => {
             for item in items {
-                prepare(item, order, plans, depth - 1)?;
+                prepare(item, order, plans, scratch, depth - 1)?;
             }
         }
-        Value::Tag(_, inner) => prepare(inner, order, plans, depth - 1)?,
+        Value::Tag(_, inner) => prepare(inner, order, plans, scratch, depth - 1)?,
         Value::Map(pairs) => {
             for (key, value) in pairs {
-                prepare(key, order, plans, depth - 1)?;
-                prepare(value, order, plans, depth - 1)?;
+                prepare(key, order, plans, scratch, depth - 1)?;
+                prepare(value, order, plans, scratch, depth - 1)?;
             }
             // Reuse canonical key encoding and sorting. Plan the swaps before
             // touching the value so even a nested duplicate is transactional.
-            let mut arena = Vec::new();
-            let mut scratch = Scratch::default();
-            let mut entries = Vec::with_capacity(pairs.len());
+            let mut arena = scratch.take_arena();
+            let mut entries = scratch.take_entries(pairs.len());
             let mut has_neg_zero = false;
             for (index, (key, _)) in pairs.iter().enumerate() {
                 let key = CanonicalSerializer {
                     out: &mut arena,
-                    scratch: &mut scratch,
+                    scratch,
                     order,
                     depth: depth - 1,
                     saw_neg_zero: &mut has_neg_zero,
@@ -137,12 +144,18 @@ fn prepare(
                     payload: index,
                 });
             }
-            sort_entries(&arena, &mut entries, order, has_neg_zero)?;
-            let mut permutation = alloc::vec![0; entries.len()];
-            for (destination, entry) in entries.iter().enumerate() {
-                permutation[entry.payload] = destination;
+            let sorted = sort_entries(&arena, &mut entries, order, has_neg_zero)?;
+            if sorted {
+                plans.push(Vec::new());
+            } else {
+                let mut permutation = alloc::vec![0; entries.len()];
+                for (destination, entry) in entries.iter().enumerate() {
+                    permutation[entry.payload] = destination;
+                }
+                plans.push(permutation);
             }
-            plans.push(permutation);
+            scratch.put_arena(arena);
+            scratch.put_entries(entries);
         }
         _ => {}
     }
@@ -407,22 +420,23 @@ fn sort_entries(
             .then_with(|| arena[a.key.clone()].cmp(&arena[b.key.clone()])),
     };
 
-    let duplicate = if has_neg_zero {
+    if has_neg_zero {
         let cmp = |a: &MapEntry, b: &MapEntry| arena[a.equivalent()].cmp(&arena[b.equivalent()]);
         entries.sort_unstable_by(cmp);
-        let duplicate = entries.windows(2).any(|w| cmp(&w[0], &w[1]).is_eq());
-        entries.sort_unstable_by(cmp_wire);
-        duplicate
-    } else {
-        if entries.windows(2).all(|w| cmp_wire(&w[0], &w[1]).is_lt()) {
-            return Ok(true);
+        if entries.windows(2).any(|w| cmp(&w[0], &w[1]).is_eq()) {
+            return Err(crate::ser::Error::msg("duplicate map key"));
         }
         entries.sort_unstable_by(cmp_wire);
-        entries
-            .windows(2)
-            .any(|w| arena[w[0].key.clone()] == arena[w[1].key.clone()])
-    };
-    if duplicate {
+        return Ok(false);
+    }
+    if entries.windows(2).all(|w| cmp_wire(&w[0], &w[1]).is_lt()) {
+        return Ok(true);
+    }
+    entries.sort_unstable_by(cmp_wire);
+    if entries
+        .windows(2)
+        .any(|w| arena[w[0].key.clone()] == arena[w[1].key.clone()])
+    {
         return Err(crate::ser::Error::msg("duplicate map key"));
     }
     Ok(false)
@@ -583,7 +597,7 @@ impl<'a> CanonicalSerializer<'a> {
                 }
             }
             Header::Map(len) => {
-                let mut map = self.into_map(len.unwrap_or(0), next);
+                let mut map = self.into_map(len, next);
                 while len != Some(map.entries.len()) {
                     let header = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
                     if len.is_none() && header == Header::Break {
@@ -606,9 +620,9 @@ impl<'a> CanonicalSerializer<'a> {
     }
 
     #[inline]
-    fn into_map(self, len: usize, depth: usize) -> CanonicalMap<'a> {
+    fn into_map(self, len: Option<usize>, depth: usize) -> CanonicalMap<'a> {
         let arena = self.scratch.take_arena();
-        let entries = self.scratch.take_entries(len);
+        let entries = self.scratch.take_entries(len.unwrap_or(0));
         CanonicalMap {
             out: self.out,
             scratch: self.scratch,
@@ -617,6 +631,7 @@ impl<'a> CanonicalSerializer<'a> {
             saw_neg_zero: self.saw_neg_zero,
             arena,
             entries,
+            expected: len,
             pending_key: None,
             has_neg_zero: false,
         }
@@ -632,16 +647,17 @@ impl<'a> CanonicalSerializer<'a> {
     ) -> CanonicalStruct<'a> {
         match shape {
             StructShape::Array => {
-                let header_pos = self.out.len();
-                self.out.push(0);
+                Encoder::from(VecWriter(self.out))
+                    .array(Some(len))
+                    .expect("Vec writes are infallible");
                 CanonicalStruct::Array(CanonicalSeq {
                     ser: self.with_depth(depth),
-                    header: ArrayHeader::Deferred(header_pos),
+                    header: ArrayHeader::Known(len),
                     count: 0,
                 })
             }
             StructShape::Map => CanonicalStruct::Map {
-                map: self.into_map(len, depth),
+                map: self.into_map(Some(len), depth),
                 keys,
                 key_cursor: KeyCursor::default(),
             },
@@ -846,6 +862,9 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
     ) -> Result<Self::SerializeTupleVariant, crate::ser::Error> {
         let next = self.check_depth()?;
         if (name, variant) == (crate::tag::NAME, crate::tag::TAGGED) {
+            if len != 2 {
+                return Err(crate::ser::Error::msg("invalid tag input"));
+            }
             return Ok(CanonicalTupleVariant::Tag {
                 ser: self.with_depth(next),
                 tag: None,
@@ -869,7 +888,7 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
     #[inline]
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, crate::ser::Error> {
         let next = self.check_depth()?;
-        Ok(self.into_map(len.unwrap_or(0), next))
+        Ok(self.into_map(len, next))
     }
 
     #[inline]
@@ -933,6 +952,9 @@ struct CanonicalSeq<'a> {
 impl CanonicalSeq<'_> {
     #[inline]
     fn push<T: ?Sized + ser::Serialize>(&mut self, value: &T) -> Result<(), crate::ser::Error> {
+        if matches!(self.header, ArrayHeader::Known(len) if self.count == len) {
+            return Err(crate::ser::Error::msg(crate::ser::BAD_LENGTH));
+        }
         let depth = self.ser.depth;
         value.serialize(self.ser.sub(depth))?;
         self.count += 1;
@@ -943,9 +965,7 @@ impl CanonicalSeq<'_> {
     fn finish(self) -> Result<(), crate::ser::Error> {
         match self.header {
             ArrayHeader::Known(len) if len != self.count => {
-                return Err(crate::ser::Error::msg(
-                    "array length does not match the number of elements",
-                ));
+                return Err(crate::ser::Error::msg(crate::ser::BAD_LENGTH));
             }
             ArrayHeader::Known(_) => {}
             ArrayHeader::Deferred(pos) => patch_definite_header(self.ser.out, pos, 4, self.count),
@@ -1077,6 +1097,7 @@ struct CanonicalMap<'a> {
     saw_neg_zero: &'a mut bool,
     arena: Vec<u8>,
     entries: Vec<MapEntry>,
+    expected: Option<usize>,
     pending_key: Option<Range<usize>>,
     has_neg_zero: bool,
 }
@@ -1106,6 +1127,9 @@ impl CanonicalMap<'_> {
     fn finish(mut self) -> Result<(), crate::ser::Error> {
         if self.pending_key.is_some() {
             return Err(crate::ser::Error::msg(crate::ser::MISSING_MAP_VALUE));
+        }
+        if self.expected.is_some_and(|len| len != self.entries.len()) {
+            return Err(crate::ser::Error::msg(crate::ser::BAD_LENGTH));
         }
         let sorted = sort_entries(
             &self.arena,
@@ -1146,6 +1170,9 @@ impl ser::SerializeMap for CanonicalMap<'_> {
     ) -> Result<(), crate::ser::Error> {
         if self.pending_key.is_some() {
             return Err(crate::ser::Error::msg(crate::ser::MISSING_MAP_VALUE));
+        }
+        if self.expected.is_some_and(|len| self.entries.len() == len) {
+            return Err(crate::ser::Error::msg(crate::ser::BAD_LENGTH));
         }
         self.pending_key = Some(self.key(|ser| key.serialize(ser))?);
         Ok(())
@@ -1199,6 +1226,9 @@ impl CanonicalStruct<'_> {
                 keys,
                 key_cursor,
             } => {
+                if map.expected.is_some_and(|len| map.entries.len() == len) {
+                    return Err(crate::ser::Error::msg(crate::ser::BAD_LENGTH));
+                }
                 let key_start = map.arena.len();
                 let (mapped, next) = key_for_field_cursor(keys, *key_cursor, key);
                 *key_cursor = next;

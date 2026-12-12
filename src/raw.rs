@@ -100,7 +100,7 @@ impl RawValue {
         depth: usize,
     ) -> Result<Self, crate::de::Error> {
         source
-            .capture(depth.min(crate::de::DEFAULT_RECURSION_LIMIT))
+            .capture(depth.min(crate::de::DEFAULT_RECURSION_LIMIT), false)
             .map(Self)
     }
 

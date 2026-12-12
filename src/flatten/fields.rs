@@ -198,13 +198,24 @@ pub fn deserializer<'de, D: de::Deserializer<'de>>(
     extensions: Names,
     deny_unknown: bool,
 ) -> impl de::Deserializer<'de, Error = D::Error> {
+    deserializer_with_tag(parent, keys, extensions, deny_unknown, None)
+}
+
+#[doc(hidden)]
+pub fn deserializer_with_tag<'de, D: de::Deserializer<'de>>(
+    parent: D,
+    keys: Keys,
+    extensions: Names,
+    deny_unknown: bool,
+    discriminator: Option<&'static str>,
+) -> impl de::Deserializer<'de, Error = D::Error> {
     Fields {
         inner: parent,
         schema: Schema {
             keys,
             extensions,
             declared: &[],
-            discriminator: None,
+            discriminator,
             deny_unknown,
         },
     }
@@ -225,15 +236,12 @@ impl<'de, D: de::Deserializer<'de>> de::Deserializer<'de> for Fields<D> {
     type Error = D::Error;
     fn deserialize_struct<V: Visitor<'de>>(
         mut self,
-        name: &'static str,
+        _name: &'static str,
         fields: Names,
         visitor: V,
     ) -> Result<V::Value, D::Error> {
         // Serde includes every accepted field alias in this list.
         self.schema.declared = fields;
-        // The derive uses the private shadow's name for a serde tag. Older
-        // derives pass a Rust identifier, which cannot start with NUL.
-        self.schema.discriminator = name.strip_prefix('\0');
         self.inner.deserialize_map(Fields {
             inner: visitor,
             schema: self.schema,

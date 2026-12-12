@@ -153,6 +153,83 @@ fn json_round_trips_as_plain_bytes() {
 }
 
 #[test]
+fn raw_iter_counts_the_top_level_item_at_every_limit() {
+    use cbor2::de::{Deserializer, Iter, RawIter, ReaderSource, SliceIter, SliceSource};
+
+    fn assert_fused<I: core::iter::FusedIterator>(_iter: &I) {}
+
+    for limit in [1, 2, 255, 256, 300] {
+        for leaf in [0x01, 0x80] {
+            let mut bytes = vec![0x81; limit.min(256) - 1];
+            bytes.push(leaf);
+            for valid in [true, false] {
+                let mut slice: RawIter<SliceSource<'_>> =
+                    Deserializer::from_slice_with_recursion_limit(&bytes, limit).into_raw_iter();
+                let mut reader: RawIter<ReaderSource<&[u8]>> =
+                    Deserializer::with_recursion_limit(bytes.as_slice(), limit).into_raw_iter();
+                assert_fused(&slice);
+                assert_fused(&reader);
+                assert_eq!(slice.next().unwrap().is_ok(), valid);
+                assert_eq!(reader.next().unwrap().is_ok(), valid);
+                bytes.insert(0, 0x81);
+            }
+        }
+    }
+
+    let typed_slice: SliceIter<'_, u8> = Deserializer::from_slice(&[1]).into_iter();
+    let typed_reader: Iter<u8, &[u8]> = Deserializer::from_reader(&[1u8][..]).into_iter();
+    assert_fused(&typed_slice);
+    assert_fused(&typed_reader);
+
+    // Nested serde RawValue capture intersects the remaining typed budget with
+    // RawValue's own DEFAULT_RECURSION_LIMIT invariant, even when the remaining
+    // budget happens to equal DEFAULT_RECURSION_LIMIT (e.g. limit 300 minus 44).
+    let mut nested = vec![0x81; 44];
+    nested.extend(vec![0x81; 255]);
+    nested.push(0x01);
+    let mut de_slice = Deserializer::from_slice_with_recursion_limit(&nested, 300);
+    let mut de_reader = Deserializer::with_recursion_limit(nested.as_slice(), 300);
+    fn decode_nested_raw<'de, D: serde::Deserializer<'de>>(
+        depth: usize,
+        de: D,
+    ) -> Result<RawValue, D::Error> {
+        struct Layer(usize);
+        impl<'de> serde::de::DeserializeSeed<'de> for Layer {
+            type Value = RawValue;
+            fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<RawValue, D::Error> {
+                if self.0 == 0 {
+                    return RawValue::deserialize(de);
+                }
+                struct V(usize);
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = RawValue;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("array")
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<RawValue, A::Error> {
+                        seq.next_element_seed(Layer(self.0 - 1))?
+                            .ok_or_else(|| serde::de::Error::custom("missing"))
+                    }
+                }
+                de.deserialize_seq(V(self.0))
+            }
+        }
+        serde::de::DeserializeSeed::deserialize(Layer(depth), de)
+    }
+    assert!(decode_nested_raw(44, &mut de_slice).is_ok());
+    assert!(decode_nested_raw(44, &mut de_reader).is_ok());
+
+    nested.insert(44, 0x81);
+    let mut de_slice = Deserializer::from_slice_with_recursion_limit(&nested, 300);
+    let mut de_reader = Deserializer::with_recursion_limit(nested.as_slice(), 300);
+    assert!(decode_nested_raw(44, &mut de_slice).is_err());
+    assert!(decode_nested_raw(44, &mut de_reader).is_err());
+}
+
+#[test]
 fn raw_sequence_preserves_headers_and_stops_at_the_first_error() {
     use cbor2::de::Deserializer;
     fn check(mut items: impl Iterator<Item = Result<RawValue, cbor2::de::Error>>, invalid: bool) {

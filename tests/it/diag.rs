@@ -380,4 +380,40 @@ fn decimal_bignums_round_trip_word_boundaries_and_carry() {
             }
         }
     }
+
+    // Leading-zero padded bignums (including u128::MAX carry and >16-byte payloads).
+    for (tag, mut payload, expected) in [
+        (2, vec![0x2a], "42"),
+        (3, vec![0x2a], "-43"),
+        (2, vec![0xff; 16], "340282366920938463463374607431768211455"),
+        (
+            3,
+            vec![0xff; 16],
+            "-340282366920938463463374607431768211456",
+        ),
+        (
+            2,
+            [&[0x01][..], &[0x00; 16][..]].concat(),
+            "340282366920938463463374607431768211456",
+        ),
+        (
+            3,
+            [&[0x01][..], &[0x00; 16][..]].concat(),
+            "-340282366920938463463374607431768211457",
+        ),
+    ] {
+        let mut padded = vec![0u8; 32];
+        padded.append(&mut payload);
+        let item = Value::Tag(tag, Box::new(Value::Bytes(padded)));
+        assert_eq!(item.to_string(), expected);
+        assert_eq!(
+            cbor2::to_cdn(cbor2::to_vec(&item).unwrap().as_slice()).unwrap(),
+            expected
+        );
+    }
+
+    // Payloads past the decimal byte limit still fall back to tagged bytes
+    // even when padded with leading zeros.
+    let huge_zeros = Value::Tag(2, Box::new(Value::Bytes(vec![0u8; 4097])));
+    assert!(huge_zeros.to_string().starts_with("2(h'00"));
 }

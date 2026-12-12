@@ -1060,6 +1060,36 @@ fn flattened_discriminator_is_not_an_extension() {
     assert_eq!(cbor2::from_slice::<Message>(&canonical).unwrap(), message);
     let bare = cbor2::cdn_to_vec(r#"{"id":7,"x":1}"#).unwrap();
     assert_eq!(cbor2::from_slice::<Message>(&bare).unwrap(), message);
+    // Discriminator value is ignored on CBOR decode, and Visitor::expecting
+    // names the real struct without internal sentinel characters.
+    let ignored_value = cbor2::cdn_to_vec(r#"{"kind":[1,2],"id":7,"x":1}"#).unwrap();
+    assert_eq!(
+        cbor2::from_slice::<Message>(&ignored_value).unwrap(),
+        message
+    );
+    struct BinaryInt;
+    impl<'de> serde::Deserializer<'de> for BinaryInt {
+        type Error = serde::de::value::Error;
+        fn is_human_readable(&self) -> bool {
+            false
+        }
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_u8(1)
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct
+            map struct enum identifier ignored_any
+        }
+    }
+    let expecting_err = <Message as serde::Deserialize>::deserialize(BinaryInt)
+        .unwrap_err()
+        .to_string();
+    assert!(expecting_err.contains("struct Message"), "{expecting_err}");
+    assert!(!expecting_err.contains('\0'), "{expecting_err:?}");
     let duplicate = cbor2::cdn_to_vec(r#"{"kind":"Message","kind":"Message","id":7}"#).unwrap();
     assert!(cbor2::from_slice::<Message>(&duplicate).is_err());
     message.extra.insert("kind".into(), 4);

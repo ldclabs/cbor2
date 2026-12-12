@@ -1205,9 +1205,15 @@ fn scan_serde(attrs: &[syn::Attribute]) -> SerdeAttrs {
                 || meta.path.is_ident("content")
             {
                 out.enum_repr = Some(meta.path.span());
-                if meta.path.is_ident("tag") {
-                    let name: syn::LitStr = meta.value()?.parse()?;
-                    out.tag = Some((name.value(), meta.path.span()));
+                if meta.path.is_ident("tag") && meta.input.peek(syn::Token![=]) {
+                    let expr: syn::Expr = meta.value()?.parse()?;
+                    if let syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    }) = expr
+                    {
+                        out.tag = Some((s.value(), meta.path.span()));
+                    }
                     return Ok(());
                 }
             }

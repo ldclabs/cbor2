@@ -97,7 +97,7 @@ struct Claims {
 
 flatten 结构体中已声明的 RawValue 字段保留原始编码，切片解码支持借用字段。扩展值可包含 CBOR 标签和简单值。带标签的已注册整数键匹配对应的声明字段，其余带标签的键直接交给扩展 map。需要保留标签时，请使用能表示 CBOR 标签的键类型；需要保留键的原始编码时，请使用 `RawValue`。扩展键与声明字段的名称、别名或注册整数键冲突时，编码会报错。二进制 flatten 适配器使用 cbor2 的原始条目协议，不支持其他二进制序列化器；可读格式仍使用普通 serde 表示。
 
-同时使用 `#[serde(tag = "kind")]` 与 `#[serde(flatten)]` 时，CBOR map 中只写入一次判别字段。解码时允许省略该字段，扩展 map 不收录它。重复的判别字段或与它同名的扩展键会触发错误。
+同时使用 `#[serde(tag = "kind")]` 与 `#[serde(flatten)]` 时，CBOR map 中只写入一次判别字段。CBOR 解码时允许省略该字段，并忽略其值（不与结构体名称做匹配校验），扩展 map 不会收录它；重复的判别字段或与它同名的扩展键会触发错误。`serde_json` 等可读格式仍走 serde 普通派生路径，受限于上游 serde 在结构体反序列化时忽略 `#[serde(tag = "...")]`，该字段会被送入扩展 map（或在 `deny_unknown_fields` 下报错）。
 
 将内层结构体 flatten 到外层时，使用的是 serde 字段名，不会继承内层类型的 `Cbor::KEYS`、tag 或 array 形状。请在外层结构体声明注册整数键，并使用扁平化 map 承载扩展标签。例如，flatten 一个包含 `#[cbor(key = 1)] value: u8` 的内层结构体，输出的键仍是文本 `"value"`。
 

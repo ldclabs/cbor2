@@ -14,6 +14,10 @@ fn framing_and_rendering(c: &mut Criterion) {
 
     struct Input<'a>(&'a [u8]);
     impl cbor2::async_io::AsyncRead for Input<'_> {
+        async fn read_some(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+
         async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
             self.0.read_exact(buf)
         }

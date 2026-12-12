@@ -716,3 +716,34 @@ fn rejects_serde_conflicts() {
     });
     assert!(msg.contains("may not be empty or contain"), "{msg}");
 }
+
+#[test]
+fn flattened_struct_tag_keeps_struct_name_and_scans_following_serde_attrs() {
+    let out = expanded(quote! {
+        #[serde(tag = "kind")]
+        struct Message {
+            id: u8,
+            #[serde(flatten)]
+            extra: BTreeMap<String, u8>,
+        }
+    });
+    assert!(!out.contains(r#"\0kind"#), "{out}");
+    assert!(out.contains(r#"rename = "Message""#), "{out}");
+    if cfg!(feature = "runtime-1-2-2") {
+        assert!(out.contains("flatten_deserializer_with_tag"), "{out}");
+    } else if cfg!(feature = "runtime-1-2-0") {
+        assert!(out.contains("flatten_deserializer"), "{out}");
+        assert!(!out.contains("flatten_deserializer_with_tag"), "{out}");
+    }
+
+    // A malformed #[serde(tag = ...)] value must not abort scanning later
+    // attributes in the same #[serde(...)] list.
+    let msg = error(quote! {
+        #[serde(tag = 123, rename = "Other")]
+        struct S {
+            #[cbor(key = 1)]
+            a: u8,
+        }
+    });
+    assert!(msg.contains("container-level #[serde(rename"), "{msg}");
+}

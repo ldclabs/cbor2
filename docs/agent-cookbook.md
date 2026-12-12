@@ -13,6 +13,7 @@ then gives the correct `cbor2` shape and the mistake to avoid.
 | Deserialize from `Read` | `cbor2::from_reader::<T, _>(reader)` |
 | Validate exactly one item | `cbor2::validate_slice(bytes)` (`validate(reader)` for readers) |
 | Read adjacent CBOR items | `cbor2::de::Deserializer::from_slice(bytes).into_iter()` (`from_reader` for readers) |
+| Capture raw items in a CBOR sequence | `cbor2::de::Deserializer::from_slice(bytes).into_raw_iter()` (`from_reader` for readers) |
 | Preserve one raw item | `cbor2::RawValue` |
 | Work with unknown data | `cbor2::Value` or `cbor2::cbor!` |
 | Preserve CBOR simple values | `cbor2::Simple` or `Value::Simple` |
@@ -47,8 +48,10 @@ let _value: cbor2::Value = cbor2::from_slice(bytes).unwrap();
 
 ## Decode a CBOR Sequence
 
-Use the deserializer iterators for sequences of adjacent CBOR items. Both stop
-after the first error. The slice iterator can borrow from its input.
+Use the deserializer iterators for sequences of adjacent CBOR items. All of
+them stop after the first error. The slice iterator can borrow from its input,
+and `into_raw_iter()` captures each item's exact `RawValue` bytes in one
+validating pass.
 
 ```rust
 let mut stream = Vec::new();

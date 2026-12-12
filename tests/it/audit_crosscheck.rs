@@ -12,16 +12,54 @@ impl cbor2::async_io::AsyncRead for Reader<'_> {
     }
 }
 
+struct BatchedReader<'a>(&'a [u8]);
+impl cbor2::async_io::AsyncRead for BatchedReader<'_> {
+    async fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, cbor2::io::Error> {
+        std::io::Read::read(&mut self.0, buf)
+    }
+
+    async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), cbor2::io::Error> {
+        std::io::Read::read_exact(&mut self.0, buf)
+    }
+}
+
 #[test]
 fn crosscheck_validators_raw_and_async_on_small_and_random_inputs() {
     let check = |input: &[u8]| {
-        let slice = cbor2::validate_slice(input).is_ok();
+        let validated = cbor2::validate_slice(input);
+        let slice = validated.is_ok();
+        let validated_outcome = outcome(validated);
         let reader = cbor2::validate(input).is_ok();
         assert_eq!(slice, reader, "validators differ: {input:x?}");
         let mut source = Reader(input);
         let async_result = block_on(cbor2::async_io::read_item_with_limit(&mut source, 256));
         let async_valid = async_result.is_ok() && source.0.is_empty();
         assert_eq!(slice, async_valid, "async differs: {input:x?}");
+        let mut batched = BatchedReader(input);
+        let batched_result = block_on(cbor2::async_io::read_item_with_limit(&mut batched, 256));
+        let batched_valid = batched_result.is_ok() && batched.0.is_empty();
+        assert_eq!(slice, batched_valid, "batched async differs: {input:x?}");
+        // Exact validation also rejects a trailing second item. Compare
+        // failures of the first item without imposing a separate size limit,
+        // across both the 1-byte default and batched `read_some` paths.
+        let mut source = Reader(input);
+        let result = block_on(cbor2::async_io::read_item(&mut source));
+        if source.0.is_empty() || result.is_err() {
+            assert_eq!(
+                validated_outcome,
+                outcome(result.map(|_| ())),
+                "async error differs: {input:x?}"
+            );
+        }
+        let mut batched = BatchedReader(input);
+        let result = block_on(cbor2::async_io::read_item(&mut batched));
+        if batched.0.is_empty() || result.is_err() {
+            assert_eq!(
+                validated_outcome,
+                outcome(result.map(|_| ())),
+                "batched async error differs: {input:x?}"
+            );
+        }
         let mut stream = cbor2::de::Deserializer::from_reader(input).into_raw_iter();
         let first = stream.next().transpose();
         let one = matches!(&first, Ok(Some(raw)) if raw.as_bytes() == input);
@@ -33,6 +71,14 @@ fn crosscheck_validators_raw_and_async_on_small_and_random_inputs() {
         }
     };
     check(&[]);
+    check(&[0x85, 0xff]);
+    check(&[0x99, 4, 0, 0xff]);
+    let mut deep_break = vec![0x81; cbor2::de::DEFAULT_RECURSION_LIMIT];
+    deep_break.push(0xff);
+    check(&deep_break);
+    let mut deep_indef_map_break = vec![0x81; cbor2::de::DEFAULT_RECURSION_LIMIT - 1];
+    deep_indef_map_break.extend([0xbf, 0x01, 0xff]);
+    check(&deep_indef_map_break);
     // Invalid UTF-8 and an overlong simple value in otherwise batchable
     // scalar runs must still hit the regular parser and fail.
     check(&[0x84, 0, 0x61, 0xff, 1, 2]);

@@ -9,7 +9,7 @@
 //! Enable the `futures` or `tokio` crate features to use the adapters in the
 //! `async_io::futures` or `async_io::tokio` modules.
 //!
-//! Definite containers batch reads within the current item. Use a buffered
+//! Definite containers can batch available bytes within the current item. Use a buffered
 //! reader (such as `tokio::io::BufReader`) for sockets as short reads are
 //! still needed for headers and indefinite containers.
 //!
@@ -59,6 +59,26 @@ pub trait AsyncRead {
         &mut self,
         buf: &mut [u8],
     ) -> impl Future<Output = Result<(), crate::io::Error>> + Send;
+
+    /// Reads up to `buf.len()` bytes, returning as soon as some bytes are
+    /// available. Return zero at EOF. Never wait for the buffer to fill.
+    ///
+    /// The default reads one byte. Override this for transports supporting
+    /// short reads to batch members of definite arrays and maps.
+    fn read_some(
+        &mut self,
+        buf: &mut [u8],
+    ) -> impl Future<Output = Result<usize, crate::io::Error>> + Send {
+        let n = buf.len().min(1);
+        let read = self.read_exact(&mut buf[..n]);
+        async move {
+            match read.await {
+                Ok(()) => Ok(n),
+                Err(err) if err.kind() == crate::io::ErrorKind::UnexpectedEof => Ok(0),
+                Err(err) => Err(err),
+            }
+        }
+    }
 }
 
 /// An async sink for bytes.
@@ -82,6 +102,11 @@ impl<T: AsyncRead + Send + ?Sized> AsyncRead for &mut T {
     #[inline]
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), crate::io::Error> {
         (**self).read_exact(buf).await
+    }
+
+    #[inline]
+    async fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, crate::io::Error> {
+        (**self).read_some(buf).await
     }
 }
 
@@ -181,9 +206,13 @@ pub mod futures {
     where
         R: futures_io::AsyncRead + Unpin + Send + ?Sized,
     {
+        async fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, crate::io::Error> {
+            poll_fn(|cx| Pin::new(&mut *self.0).poll_read(cx, buf)).await
+        }
+
         async fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<(), crate::io::Error> {
             while !buf.is_empty() {
-                let n = poll_fn(|cx| Pin::new(&mut *self.0).poll_read(cx, buf)).await?;
+                let n = self.read_some(buf).await?;
                 if n == 0 {
                     return Err(crate::io::ErrorKind::UnexpectedEof.into());
                 }
@@ -240,6 +269,11 @@ pub mod tokio {
     where
         R: ::tokio::io::AsyncRead + Unpin + Send + ?Sized,
     {
+        async fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, crate::io::Error> {
+            use ::tokio::io::AsyncReadExt as _;
+            self.0.read(buf).await
+        }
+
         async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), crate::io::Error> {
             use ::tokio::io::AsyncReadExt as _;
 
@@ -352,42 +386,100 @@ where
     writer.flush().await.map_err(crate::ser::Error::Io)
 }
 
-// Read directly into the final item. Bytes beyond pos are guaranteed to
-// belong to it: every outstanding member in a definite container needs at
-// least one byte, even when its eventual header or body takes more.
+// Read into the final item. Only bytes[..filled] have arrived. The rest
+// is reusable space for short reads, never visible to the parser.
 struct Framer<'a, R: ?Sized> {
     reader: &'a mut R,
     bytes: Vec<u8>,
+    filled: usize,
     pos: usize,
-    limit: usize,
+    limit: Option<usize>,
+    // Minimum remaining bytes required by all open frames when `limit` is set:
+    // one per remaining definite member, one per open indefinite container's
+    // break byte, plus one for an outstanding indefinite map value.
+    pending: usize,
 }
 
 impl<R: AsyncRead + ?Sized> Framer<'_, R> {
-    async fn ensure(&mut self, len: usize) -> Result<(), Error> {
-        if len > self.limit - self.pos {
-            return Err(Error::semantic(self.pos, "CBOR item exceeds size limit"));
-        }
-        let end = self.pos + len;
-        while self.bytes.len() < end {
-            let used = self.bytes.len();
-            self.bytes.resize(used + (end - used).min(CHUNK), 0);
-            self.reader.read_exact(&mut self.bytes[used..]).await?;
+    fn check_size(&self, extra: usize) -> Result<(), Error> {
+        if let Some(limit) = self.limit {
+            let left = limit.saturating_sub(self.pos);
+            if self.pending > left || extra > left - self.pending {
+                return Err(Error::semantic(self.pos, "CBOR item exceeds size limit"));
+            }
         }
         Ok(())
     }
 
-    async fn header(&mut self) -> Result<Header, Error> {
-        if self.pos == self.bytes.len() {
-            self.ensure(1).await?;
+    fn add_pending(&mut self, n: usize) -> Result<(), Error> {
+        if self.limit.is_some() {
+            self.pending = self
+                .pending
+                .checked_add(n)
+                .ok_or_else(|| Error::semantic(self.pos, "CBOR item exceeds size limit"))?;
+            self.check_size(0)?;
         }
+        Ok(())
+    }
+
+    fn sub_pending(&mut self, n: usize) {
+        if self.limit.is_some() {
+            self.pending -= n;
+        }
+    }
+
+    fn reserve_space(&mut self, len: usize) {
+        let end = self.filled + len;
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+    }
+
+    // Only wait for bytes required by a known header or string body.
+    async fn ensure(&mut self, len: usize) -> Result<(), Error> {
+        self.check_size(len)?;
+        let mut missing = len.saturating_sub(self.filled - self.pos);
+        while missing > 0 {
+            let n = missing.min(CHUNK);
+            let start = self.filled;
+            self.reserve_space(n);
+            self.reader
+                .read_exact(&mut self.bytes[start..start + n])
+                .await?;
+            self.filled += n;
+            missing -= n;
+        }
+        Ok(())
+    }
+
+    // A complete member needs at least one byte, but an invalid prefix
+    // can already be conclusive before any subsequent members arrive.
+    async fn prefetch(&mut self, remaining: usize) -> Result<(), Error> {
+        let n = remaining.min(CHUNK);
+        let start = self.filled;
+        self.reserve_space(n);
+        let read = self
+            .reader
+            .read_some(&mut self.bytes[start..start + n])
+            .await?;
+        if read == 0 {
+            return Err(crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof).into());
+        }
+        if read > n {
+            return Err(crate::io::Error::from(crate::io::ErrorKind::InvalidData).into());
+        }
+        self.filled += read;
+        Ok(())
+    }
+
+    async fn header(&mut self) -> Result<Header, Error> {
+        self.ensure(1).await?;
         let start = self.pos;
         let first = self.bytes[start];
         self.pos += 1;
         if let n @ 24..=27 = first & 31 {
             let width = 1 << (n - 24);
-            if width > self.bytes.len() - self.pos {
-                self.ensure(width).await?;
-            }
+            self.ensure(width).await?;
         }
         let (arg, len) =
             crate::core::header_arg(first, start, |n| Ok(&self.bytes[start + 1..=start + n]))?;
@@ -396,9 +488,7 @@ impl<R: AsyncRead + ?Sized> Framer<'_, R> {
     }
 
     async fn body(&mut self, len: usize, text: bool) -> Result<(), Error> {
-        if len > self.bytes.len() - self.pos {
-            self.ensure(len).await?;
-        }
+        self.ensure(len).await?;
         let start = self.pos;
         self.pos += len;
         if text {
@@ -410,7 +500,9 @@ impl<R: AsyncRead + ?Sized> Framer<'_, R> {
     // Each segment is a definite string of the same type, with its own
     // UTF-8 boundary.
     async fn segments(&mut self, text: bool) -> Result<(), Error> {
+        self.add_pending(1)?;
         loop {
+            self.sub_pending(1);
             let start = self.pos;
             let len = match self.header().await? {
                 Header::Break => return Ok(()),
@@ -418,6 +510,7 @@ impl<R: AsyncRead + ?Sized> Framer<'_, R> {
                 Header::Bytes(Some(len)) if !text => len,
                 _ => return Err(Error::Syntax(start)),
             };
+            self.add_pending(1)?;
             self.body(len, text).await?;
         }
     }
@@ -437,9 +530,12 @@ async fn read_item_inner<R: AsyncRead + ?Sized>(
     let mut input = Framer {
         reader,
         bytes: Vec::new(),
+        filled: 0,
         pos: 0,
-        limit: max_len.unwrap_or(usize::MAX),
+        limit: max_len,
+        pending: usize::from(max_len.is_some()),
     };
+    input.check_size(0)?;
     let mut stack = Vec::with_capacity(8);
     stack.push(Frame::Definite(1));
 
@@ -451,30 +547,35 @@ async fn read_item_inner<R: AsyncRead + ?Sized>(
                 stack.pop();
                 continue;
             }
-            if too_deep {
-                return Err(Error::RecursionLimitExceeded);
-            }
-            // Never request more than a bounded chunk or the remaining
-            // budget. Incomplete headers fall through to the normal parser.
-            if input.pos == input.bytes.len() {
-                input.ensure((*remaining).min(CHUNK)).await?;
-            }
-            let (count, len) = crate::core::scalar_prefix(&input.bytes[input.pos..], *remaining);
-            *remaining -= count;
-            input.pos += len;
-            if *remaining == 0 || input.pos == input.bytes.len() {
-                continue;
+            if !too_deep {
+                if input.pos == input.filled {
+                    input.prefetch(*remaining).await?;
+                }
+                let (count, len) =
+                    crate::core::scalar_prefix(&input.bytes[input.pos..input.filled], *remaining);
+                *remaining -= count;
+                input.sub_pending(count);
+                input.pos += len;
+                input.check_size(0)?;
+                if *remaining == 0 || input.pos == input.filled {
+                    continue;
+                }
             }
         }
+        input.sub_pending(1);
 
         let start = input.pos;
         let header = input.header().await?;
         if header == Header::Break {
-            if !matches!(frame, Frame::IndefArray | Frame::IndefMap { value: false }) {
-                return Err(Error::Syntax(start));
+            match frame {
+                Frame::IndefArray | Frame::IndefMap { value: false } => {
+                    stack.pop();
+                    continue;
+                }
+                Frame::IndefMap { value: true } => return Err(Error::Syntax(start)),
+                Frame::Definite(_) if !too_deep => return Err(Error::Syntax(start)),
+                Frame::Definite(_) => return Err(Error::RecursionLimitExceeded),
             }
-            stack.pop();
-            continue;
         }
         // At the depth limit an empty indefinite container may still close.
         if too_deep {
@@ -482,25 +583,52 @@ async fn read_item_inner<R: AsyncRead + ?Sized>(
         }
         match frame {
             Frame::Definite(n) => *n -= 1,
-            Frame::IndefArray => {}
-            Frame::IndefMap { value } => *value = !*value,
+            Frame::IndefArray => input.add_pending(1)?,
+            Frame::IndefMap { value } => {
+                if !*value {
+                    *value = true;
+                    input.add_pending(2)?;
+                } else {
+                    *value = false;
+                }
+            }
         }
-        match header {
-            Header::Bytes(Some(len)) => input.body(len, false).await?,
-            Header::Text(Some(len)) => input.body(len, true).await?,
-            Header::Bytes(None) => input.segments(false).await?,
-            Header::Text(None) => input.segments(true).await?,
-            Header::Tag(_) => stack.push(Frame::Definite(1)),
-            Header::Array(Some(n)) => stack.push(Frame::Definite(n)),
-            Header::Map(Some(n)) => stack.push(Frame::Definite(
-                n.checked_mul(2).ok_or(Error::Syntax(start))?,
-            )),
-            Header::Array(None) => stack.push(Frame::IndefArray),
-            Header::Map(None) => stack.push(Frame::IndefMap { value: false }),
-            Header::Positive(_) | Header::Negative(_) | Header::Float(_) | Header::Simple(_) => {}
+        let child = match header {
+            Header::Bytes(Some(len)) => {
+                input.body(len, false).await?;
+                continue;
+            }
+            Header::Text(Some(len)) => {
+                input.body(len, true).await?;
+                continue;
+            }
+            Header::Bytes(None) => {
+                input.segments(false).await?;
+                continue;
+            }
+            Header::Text(None) => {
+                input.segments(true).await?;
+                continue;
+            }
+            Header::Tag(_) => Frame::Definite(1),
+            Header::Array(Some(n)) => Frame::Definite(n),
+            Header::Map(Some(n)) => Frame::Definite(n.checked_mul(2).ok_or(Error::Syntax(start))?),
+            Header::Array(None) => Frame::IndefArray,
+            Header::Map(None) => Frame::IndefMap { value: false },
+            Header::Positive(_) | Header::Negative(_) | Header::Float(_) | Header::Simple(_) => {
+                continue
+            }
             Header::Break => unreachable!("handled above"),
-        }
+        };
+        let min_bytes = match child {
+            Frame::Definite(n) => n,
+            Frame::IndefArray | Frame::IndefMap { .. } => 1,
+        };
+        input.add_pending(min_bytes)?;
+        stack.push(child);
     }
-    debug_assert_eq!(input.pos, input.bytes.len());
+    debug_assert_eq!(input.pending, 0);
+    debug_assert_eq!(input.pos, input.filled);
+    input.bytes.truncate(input.filled);
     Ok(input.bytes)
 }
