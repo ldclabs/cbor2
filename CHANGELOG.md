@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+* Keep a serde struct discriminator out of flattened CBOR extensions.
+  Reject duplicate discriminators and extension entries that reuse the name.
+* Reject unpaired map keys and values from custom serializers in ordinary,
+  deterministic and dynamic encoders.
+
+### Added
+
+* `Deserializer::into_raw_iter` captures exact CBOR sequence items with one
+  validation pass each. The CLI uses it for diagnostic output.
+
+### Performance
+
+* Batch bounded async reads in definite containers and scan runs of scalars
+  directly on slices. Speed up integer label lookup in declaration order.
+* Reuse canonical map buffers for raw items and copy sorted map bodies in
+  one operation. Format bignums in groups of nine decimal digits.
+
 ## [1.2.1] - 2026-12-01
 
 ### Fixed

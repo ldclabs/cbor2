@@ -259,7 +259,10 @@ conclusions, and assess allocation counts separately from timing.
 `cargo bench --bench focused` covers raw-item encode/decode/sizing,
 canonical integer and compound keys, length-first sorting of mixed keys, CDN
 arrays of small signed integers and individual large literals, flattened
-records and 1,024-chunk strings. The fixtures keep the same logical and wire
+records and 1,024-chunk strings. It also measures decimal bignum rendering,
+raw sequences, canonical maps within raw items and bounded async framing
+of integer arrays. The async source completes reads in memory, so timings
+exclude transport and scheduling costs. The fixtures keep the same logical and wire
 shape when comparing revisions. `parse_results.py` also emits these results
 and includes the `validate_slice` structural-scan column.
 

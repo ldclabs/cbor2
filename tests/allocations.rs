@@ -40,6 +40,17 @@ fn measured<T>(operation: impl FnOnce() -> T) -> (T, (usize, usize)) {
 }
 
 #[test]
+fn raw_canonical_maps_reuse_scratch_between_siblings() {
+    let maps = vec![std::collections::BTreeMap::from([("a", 1), ("b", 2)]); 256];
+    let raw = cbor2::RawValue::serialized(&maps).unwrap();
+    let (bytes, (calls, _)) = measured(|| cbor2::to_canonical_vec(&raw).unwrap());
+    assert_eq!(bytes, raw.as_bytes());
+    // Growth of the output plus one set of map buffers, independent of the
+    // number of siblings.
+    assert!(calls < 24, "{calls} allocations");
+}
+
+#[test]
 fn raw_writes_and_sizing_do_not_allocate() {
     let payload = vec![0x55u8; 1024 * 1024];
     let raw = cbor2::RawValue::serialized(serde_bytes::Bytes::new(&payload)).unwrap();

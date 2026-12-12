@@ -397,40 +397,10 @@ impl<'a, R: Read> Renderer<'a, R> {
     // chunk boundaries; up to three trailing bytes of an incomplete character
     // carry over to the next chunk.
     fn text_segment(&mut self, len: usize) -> Result<(), Error> {
-        let offset = self.decoder.offset();
         self.out.push('"');
-
-        let mut carry = 0usize;
-        let mut remaining = len;
-        while remaining > 0 {
-            let n = remaining.min(self.scratch.len() - carry);
-            self.decoder
-                .read_exact(&mut self.scratch[carry..carry + n])?;
-            remaining -= n;
-            let filled = carry + n;
-
-            match core::str::from_utf8(&self.scratch[..filled]) {
-                Ok(s) => {
-                    let _ = escape_into(&mut self.out, s);
-                    carry = 0;
-                }
-                Err(err) => {
-                    // An incomplete character is only acceptable while more
-                    // body bytes are coming.
-                    if err.error_len().is_some() || remaining == 0 {
-                        return Err(Error::Syntax(offset));
-                    }
-
-                    let valid = err.valid_up_to();
-                    let s = core::str::from_utf8(&self.scratch[..valid])
-                        .expect("prefix is valid UTF-8");
-                    let _ = escape_into(&mut self.out, s);
-                    self.scratch.copy_within(valid..filled, 0);
-                    carry = filled - valid;
-                }
-            }
-        }
-
+        crate::de::utf8_chunks(&mut self.decoder, len, &mut self.scratch, |text| {
+            let _ = escape_into(&mut self.out, text);
+        })?;
         self.out.push('"');
         Ok(())
     }
@@ -662,45 +632,42 @@ pub(crate) fn write_bignum<W: core::fmt::Write>(
         return write_tagged_bytes(out, tag_number, payload);
     }
 
+    // Tag 3 represents -1-n. Apply the extra unit to the magnitude, even
+    // when the final word or the entire u128 overflows.
     let negative = tag_number == tag::BIGNEG;
-    let mut work: Vec<u8> = payload.iter().copied().skip_while(|&b| b == 0).collect();
-
     if negative {
-        // Print -(n + 1): add one to the magnitude.
-        let mut carry = true;
-        for b in work.iter_mut().rev() {
-            (*b, carry) = b.overflowing_add(1);
-            if !carry {
-                break;
-            }
-        }
-        if carry {
-            work.insert(0, 1);
-        }
         out.write_char('-')?;
-    } else if work.is_empty() {
-        return out.write_char('0');
     }
-
-    // Repeated division by ten produces the decimal digits in reverse.
-    let mut decimal = Vec::new();
-    let mut start = 0;
-    while start < work.len() {
-        let mut rem = 0u32;
-        for b in work[start..].iter_mut() {
-            let cur = rem * 256 + u32::from(*b);
-            *b = (cur / 10) as u8;
-            rem = cur % 10;
-        }
-        decimal.push(b'0' + rem as u8);
-
-        while start < work.len() && work[start] == 0 {
-            start += 1;
+    if payload.len() <= 16 {
+        let mut buf = [0; 16];
+        buf[16 - payload.len()..].copy_from_slice(payload);
+        if let Some(n) = u128::from_be_bytes(buf).checked_add(u128::from(negative)) {
+            return write!(out, "{n}");
         }
     }
 
-    for digit in decimal.iter().rev() {
-        out.write_char(char::from(*digit))?;
+    // Convert four input bytes at a time to little-endian base-10^9 digits.
+    // A digit shifted by up to 32 bits plus carry always fits in u64.
+    const BASE: u64 = 1_000_000_000;
+    let mut digits = Vec::<u32>::with_capacity(payload.len() / 3 + 1);
+    let mut chunks = payload.chunks(4);
+    while let Some(chunk) = chunks.next() {
+        let shift = 8 * chunk.len();
+        let mut carry = chunk.iter().fold(0u64, |n, &b| n << 8 | u64::from(b));
+        carry += u64::from(negative && chunks.len() == 0);
+        for digit in &mut digits {
+            let n = (u64::from(*digit) << shift) + carry;
+            *digit = (n % BASE) as u32;
+            carry = n / BASE;
+        }
+        while carry != 0 {
+            digits.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
+    }
+    write!(out, "{}", digits.pop().unwrap_or(0))?;
+    for digit in digits.iter().rev() {
+        write!(out, "{digit:09}")?;
     }
     Ok(())
 }

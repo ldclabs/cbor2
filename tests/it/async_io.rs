@@ -10,16 +10,22 @@ use crate::util::block_on;
 struct Cursor {
     data: Vec<u8>,
     pos: usize,
+    reads: usize,
 }
 
 impl Cursor {
     fn new(data: Vec<u8>) -> Self {
-        Self { data, pos: 0 }
+        Self {
+            data,
+            pos: 0,
+            reads: 0,
+        }
     }
 }
 
 impl AsyncRead for Cursor {
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), std::io::Error> {
+        self.reads += 1;
         let end = self.pos + buf.len();
         if end > self.data.len() {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -45,6 +51,33 @@ impl AsyncWrite for Sink {
     async fn flush(&mut self) -> Result<(), std::io::Error> {
         self.flushed = true;
         Ok(())
+    }
+}
+
+#[test]
+fn definite_containers_batch_only_bytes_of_the_current_item() {
+    for item in [cbor2::to_vec(&vec![7u8; 1024]).unwrap(), {
+        let mut bytes = vec![0xb9, 0x02, 0x00];
+        bytes.extend([0x01, 0xf5].repeat(512));
+        bytes
+    }] {
+        let mut reader = Cursor::new([item.as_slice(), &[42]].concat());
+        assert_eq!(block_on(async_io::read_item(&mut reader)).unwrap(), item);
+        assert_eq!(reader.pos, item.len());
+        assert!(reader.reads <= 3);
+    }
+    let item =
+        cbor2::cdn_to_vec(r#"[1, 100000, "水", ilts<<"a","b">>, {_ 1: [2, 3]}, 4]"#).unwrap();
+    for limit in 0..=item.len() {
+        let mut reader = Cursor::new([item.as_slice(), &[0x01]].concat());
+        let result = block_on(async_io::read_item_with_limit(&mut reader, limit));
+        assert!(reader.pos <= limit);
+        if limit == item.len() {
+            assert_eq!(result.unwrap(), item);
+            assert_eq!(block_on(async_io::read_item(&mut reader)).unwrap(), [1]);
+        } else {
+            assert!(result.is_err());
+        }
     }
 }
 

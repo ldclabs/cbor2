@@ -4,6 +4,71 @@ use cbor2::{Cbor, RawValue, Value};
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use std::{collections::BTreeMap, hint::black_box};
 
+fn framing_and_rendering(c: &mut Criterion) {
+    use std::{
+        future::Future,
+        io::Read,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    struct Input<'a>(&'a [u8]);
+    impl cbor2::async_io::AsyncRead for Input<'_> {
+        async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+            self.0.read_exact(buf)
+        }
+    }
+    let read = |bytes: &[u8]| {
+        let mut input = Input(bytes);
+        let mut fut = pin!(cbor2::async_io::read_item_with_limit(
+            &mut input,
+            bytes.len()
+        ));
+        match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(item) => item.unwrap(),
+            Poll::Pending => unreachable!(),
+        }
+    };
+    for (name, ints) in [
+        ("small", vec![7; 1024]),
+        ("mixed", cbor2_bench::int_array(1024)),
+    ] {
+        let bytes = cbor2::to_vec(&ints).unwrap();
+        assert_eq!(read(&bytes), bytes);
+        c.bench_function(&format!("focused/async/{name}"), |b| {
+            b.iter(|| read(black_box(&bytes)))
+        });
+        c.bench_function(&format!("focused/raw/array_{name}"), |b| {
+            b.iter(|| cbor2::from_slice::<RawValue>(black_box(&bytes)).unwrap())
+        });
+        c.bench_function(&format!("focused/raw/stream_{name}"), |b| {
+            b.iter(|| {
+                cbor2::de::Deserializer::from_slice(black_box(&bytes))
+                    .into_raw_iter()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+            })
+        });
+    }
+    for size in [16, 64, 256] {
+        let bytes = cbor2::cdn_to_vec(&format!("2(h'{}')", "fa".repeat(size))).unwrap();
+        let text = cbor2::to_cdn(bytes.as_slice()).unwrap();
+        assert_eq!(cbor2::cdn_to_vec(&text).unwrap(), bytes);
+        c.bench_function(&format!("focused/decimal_output/{size}"), |b| {
+            b.iter(|| cbor2::to_cdn(black_box(bytes.as_slice())).unwrap())
+        });
+    }
+    let maps: Vec<_> = (0..256)
+        .map(|i| BTreeMap::from([("a", i), ("b", i + 1)]))
+        .collect();
+    let raw = RawValue::serialized(&maps).unwrap();
+    assert_eq!(cbor2::to_canonical_vec(&raw).unwrap(), raw.as_bytes());
+    c.bench_function("focused/canonical/raw_maps", |b| {
+        b.iter(|| cbor2::to_canonical_vec(black_box(&raw)).unwrap())
+    });
+}
+
 #[derive(serde::Deserialize)]
 struct KnownFields {
     id: u64,
@@ -270,5 +335,5 @@ fn focused(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, focused, review);
+criterion_group!(benches, focused, review, framing_and_rendering);
 criterion_main!(benches);

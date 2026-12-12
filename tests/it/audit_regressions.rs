@@ -207,6 +207,38 @@ fn canonical_error_does_not_erase_map() {
 }
 
 #[test]
+fn map_serializers_reject_unpaired_keys_and_values() {
+    struct Invalid(&'static str);
+    impl serde::Serialize for Invalid {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = serializer.serialize_map(None)?;
+            for (n, op) in self.0.bytes().enumerate() {
+                if op == b'k' {
+                    map.serialize_key(&n)?;
+                } else {
+                    map.serialize_value(&n)?;
+                }
+            }
+            map.end()
+        }
+    }
+    for ops in ["k", "kkv", "v", "kvv", "kvk"] {
+        let value = Invalid(ops);
+        assert!(Value::serialized(&value).is_err(), "{ops}");
+        assert!(cbor2::to_vec(&value).is_err(), "{ops}");
+        for order in [cbor2::KeyOrder::Bytewise, cbor2::KeyOrder::LengthFirst] {
+            let mut out = vec![1];
+            assert!(
+                cbor2::to_canonical_writer_with(&value, &mut out, order).is_err(),
+                "{ops}"
+            );
+            assert_eq!(out, [1]);
+        }
+    }
+}
+
+#[test]
 fn canonical_writer_does_not_write_before_semantic_validation() {
     let value = Value::Array(vec![
         Value::from(7),
@@ -783,6 +815,13 @@ fn raw_value_depth_boundary_matches_validate_slice() {
         let mut bytes = vec![0x81; cbor2::de::DEFAULT_RECURSION_LIMIT - 1];
         bytes.push(leaf);
         let expected = cbor2::RawValue::new(bytes.clone()).unwrap();
+        let raw = |bytes: &[u8]| {
+            cbor2::de::Deserializer::from_slice_with_recursion_limit(bytes, 512)
+                .into_raw_iter()
+                .next()
+                .unwrap()
+        };
+        assert_eq!(raw(&bytes).unwrap(), expected);
         assert_eq!(from_slice::<cbor2::RawValue>(&bytes).unwrap(), expected);
         assert_eq!(
             cbor2::from_reader::<cbor2::RawValue, _>(&bytes[..]).unwrap(),
@@ -791,6 +830,7 @@ fn raw_value_depth_boundary_matches_validate_slice() {
         assert!(!expected.to_string().is_empty());
 
         bytes.insert(0, 0x81);
+        assert!(raw(&bytes).is_err());
         assert!(cbor2::validate_slice(&bytes).is_err());
         assert!(from_slice::<cbor2::RawValue>(&bytes).is_err());
         assert!(cbor2::from_reader::<cbor2::RawValue, _>(&bytes[..]).is_err());

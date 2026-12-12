@@ -1,6 +1,6 @@
 //! Deterministic encoding support (RFC 8949 §4.2).
 
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 use core::ops::Range;
 
 use serde::ser::{self, Error as _};
@@ -95,98 +95,6 @@ impl Value {
     }
 }
 
-struct Entry<'a> {
-    encoded: core::ops::Range<usize>,
-    equivalent: core::ops::Range<usize>,
-    value: &'a Value,
-    original: usize,
-}
-
-// One byte arena per map, instead of a separate allocation for every key.
-fn ordered<'a>(
-    pairs: &'a [(Value, Value)],
-    order: KeyOrder,
-    zero: bool,
-    depth: usize,
-) -> Result<(Vec<u8>, Vec<Entry<'a>>), crate::ser::Error> {
-    let mut arena = Vec::new();
-    let mut entries = Vec::with_capacity(pairs.len());
-    let mut same_order = true;
-    for (original, (key, value)) in pairs.iter().enumerate() {
-        let start = arena.len();
-        encode(
-            key,
-            &mut crate::core::Encoder::from(&mut arena),
-            order,
-            zero,
-            depth,
-        )?;
-        let encoded = start..arena.len();
-        let equivalent = if !zero && has_negative_zero(key) {
-            same_order = false;
-            let start = arena.len();
-            encode(
-                key,
-                &mut crate::core::Encoder::from(&mut arena),
-                order,
-                true,
-                depth,
-            )?;
-            start..arena.len()
-        } else {
-            encoded.clone()
-        };
-        entries.push(Entry {
-            encoded,
-            equivalent,
-            value,
-            original,
-        });
-    }
-    let sort_wire = |entries: &mut [Entry<'a>]| match order {
-        KeyOrder::Bytewise => {
-            entries.sort_unstable_by(|a, b| arena[a.encoded.clone()].cmp(&arena[b.encoded.clone()]))
-        }
-        KeyOrder::LengthFirst => entries.sort_unstable_by(|a, b| {
-            a.encoded
-                .len()
-                .cmp(&b.encoded.len())
-                .then_with(|| arena[a.encoded.clone()].cmp(&arena[b.encoded.clone()]))
-        }),
-    };
-    if same_order {
-        sort_wire(&mut entries);
-    } else {
-        // Signed-zero equivalence can put duplicates apart in wire order.
-        entries
-            .sort_unstable_by(|a, b| arena[a.equivalent.clone()].cmp(&arena[b.equivalent.clone()]));
-    }
-    if entries
-        .windows(2)
-        .any(|w| arena[w[0].equivalent.clone()] == arena[w[1].equivalent.clone()])
-    {
-        return Err(crate::ser::Error::msg("duplicate map key"));
-    }
-    if !same_order {
-        sort_wire(&mut entries);
-    }
-    Ok((arena, entries))
-}
-
-fn has_negative_zero(value: &Value) -> bool {
-    match value {
-        Value::Float(x) => x.to_bits() == (-0.0f64).to_bits(),
-        Value::Array(items) => items.iter().any(has_negative_zero),
-        Value::Map(items) => items
-            .iter()
-            .any(|(k, v)| has_negative_zero(k) || has_negative_zero(v)),
-        Value::Tag(_, inner) => has_negative_zero(inner),
-        _ => false,
-    }
-}
-
-// Validate before changing the value; retain only map permutations, not
-// cloned payloads. Plans are consumed in the same postorder by normalize.
 fn prepare(
     value: &Value,
     order: KeyOrder,
@@ -208,10 +116,31 @@ fn prepare(
                 prepare(key, order, plans, depth - 1)?;
                 prepare(value, order, plans, depth - 1)?;
             }
-            let (_, entries) = ordered(pairs, order, false, depth - 1)?;
+            // Reuse canonical key encoding and sorting. Plan the swaps before
+            // touching the value so even a nested duplicate is transactional.
+            let mut arena = Vec::new();
+            let mut scratch = Scratch::default();
+            let mut entries = Vec::with_capacity(pairs.len());
+            let mut has_neg_zero = false;
+            for (index, (key, _)) in pairs.iter().enumerate() {
+                let key = CanonicalSerializer {
+                    out: &mut arena,
+                    scratch: &mut scratch,
+                    order,
+                    depth: depth - 1,
+                    saw_neg_zero: &mut has_neg_zero,
+                }
+                .key(|ser| ser::Serialize::serialize(key, ser))?;
+                entries.push(MapEntry {
+                    key,
+                    value_start: arena.len(),
+                    payload: index,
+                });
+            }
+            sort_entries(&arena, &mut entries, order, has_neg_zero)?;
             let mut permutation = alloc::vec![0; entries.len()];
             for (destination, entry) in entries.iter().enumerate() {
-                permutation[entry.original] = destination;
+                permutation[entry.payload] = destination;
             }
             plans.push(permutation);
         }
@@ -442,19 +371,33 @@ fn finalize_bignum_tag(
     Ok(())
 }
 
+// Store each boundary once. Only a key containing -0 has an extra
+// equivalence encoding between the wire key and the start of its value.
 struct MapEntry {
     key: Range<usize>,
-    equiv: Range<usize>,
-    val: Range<usize>,
+    value_start: usize,
+    // End of the value in a byte arena, or the original index when planning
+    // a permutation for Value::canonicalize.
+    payload: usize,
 }
 
-fn finish_canonical_map(
-    out: &mut Vec<u8>,
+impl MapEntry {
+    fn equivalent(&self) -> Range<usize> {
+        if self.key.end == self.value_start {
+            self.key.clone()
+        } else {
+            self.key.end..self.value_start
+        }
+    }
+}
+
+// Returns true when the original arena is already in wire order.
+fn sort_entries(
     arena: &[u8],
     entries: &mut [MapEntry],
     order: KeyOrder,
     has_neg_zero: bool,
-) -> Result<(), crate::ser::Error> {
+) -> Result<bool, crate::ser::Error> {
     let cmp_wire = |a: &MapEntry, b: &MapEntry| match order {
         KeyOrder::Bytewise => arena[a.key.clone()].cmp(&arena[b.key.clone()]),
         KeyOrder::LengthFirst => a
@@ -464,232 +407,25 @@ fn finish_canonical_map(
             .then_with(|| arena[a.key.clone()].cmp(&arena[b.key.clone()])),
     };
 
-    if !has_neg_zero {
-        let mut sorted = true;
-        for w in entries.windows(2) {
-            match cmp_wire(&w[0], &w[1]) {
-                core::cmp::Ordering::Less => {}
-                core::cmp::Ordering::Equal => {
-                    return Err(crate::ser::Error::msg("duplicate map key"));
-                }
-                core::cmp::Ordering::Greater => {
-                    sorted = false;
-                    break;
-                }
-            }
-        }
-        if !sorted {
-            entries.sort_unstable_by(cmp_wire);
-            if entries
-                .windows(2)
-                .any(|w| arena[w[0].key.clone()] == arena[w[1].key.clone()])
-            {
-                return Err(crate::ser::Error::msg("duplicate map key"));
-            }
-        }
+    let duplicate = if has_neg_zero {
+        let cmp = |a: &MapEntry, b: &MapEntry| arena[a.equivalent()].cmp(&arena[b.equivalent()]);
+        entries.sort_unstable_by(cmp);
+        let duplicate = entries.windows(2).any(|w| cmp(&w[0], &w[1]).is_eq());
+        entries.sort_unstable_by(cmp_wire);
+        duplicate
     } else {
-        entries.sort_unstable_by(|a, b| arena[a.equiv.clone()].cmp(&arena[b.equiv.clone()]));
-        if entries
-            .windows(2)
-            .any(|w| arena[w[0].equiv.clone()] == arena[w[1].equiv.clone()])
-        {
-            return Err(crate::ser::Error::msg("duplicate map key"));
+        if entries.windows(2).all(|w| cmp_wire(&w[0], &w[1]).is_lt()) {
+            return Ok(true);
         }
         entries.sort_unstable_by(cmp_wire);
+        entries
+            .windows(2)
+            .any(|w| arena[w[0].key.clone()] == arena[w[1].key.clone()])
+    };
+    if duplicate {
+        return Err(crate::ser::Error::msg("duplicate map key"));
     }
-
-    Encoder::from(VecWriter(out)).map(Some(entries.len()))?;
-    out.reserve(arena.len());
-    for entry in entries.iter() {
-        if entry.key.end == entry.val.start {
-            out.extend_from_slice(&arena[entry.key.start..entry.val.end]);
-        } else {
-            out.extend_from_slice(&arena[entry.key.clone()]);
-            out.extend_from_slice(&arena[entry.val.clone()]);
-        }
-    }
-    Ok(())
-}
-
-// Re-encodes one complete CBOR item from wire bytes directly into canonical
-// CBOR. Used for `RawValue` (preserving `undefined` and simple values) and
-// for computing signed-zero equivalence keys (`zero = true`).
-fn canonicalize_wire_bytes(
-    bytes: &[u8],
-    out: &mut Vec<u8>,
-    order: KeyOrder,
-    zero: bool,
-    depth: usize,
-    saw_neg_zero: &mut bool,
-) -> Result<(), crate::ser::Error> {
-    let mut decoder = Decoder::from(bytes);
-    let header = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
-    canonicalize_wire_header(&mut decoder, header, out, order, zero, depth, saw_neg_zero)?;
-    if !decoder.is_exhausted() {
-        return Err(crate::ser::Error::msg("trailing data after raw CBOR item"));
-    }
-    Ok(())
-}
-
-fn canonicalize_wire_header(
-    decoder: &mut Decoder<&[u8]>,
-    header: Header,
-    out: &mut Vec<u8>,
-    order: KeyOrder,
-    zero: bool,
-    depth: usize,
-    saw_neg_zero: &mut bool,
-) -> Result<(), crate::ser::Error> {
-    if depth == 0 {
-        return Err(crate::ser::Error::msg("recursion limit exceeded"));
-    }
-
-    match header {
-        Header::Positive(x) => Encoder::from(VecWriter(out)).positive(x)?,
-        Header::Negative(x) => Encoder::from(VecWriter(out)).negative(x)?,
-        Header::Simple(x) => Encoder::from(VecWriter(out)).simple(x)?,
-        Header::Float(x) => emit_canonical_float(out, x, zero, saw_neg_zero)?,
-        Header::Break => return Err(crate::ser::Error::msg("unexpected break")),
-
-        Header::Bytes(Some(len)) => {
-            let body = decoder.borrow_body(len)?;
-            Encoder::from(VecWriter(out)).bytes(body)?;
-        }
-        Header::Bytes(None) => {
-            let mut body = Vec::new();
-            decoder
-                .bytes_body(None, &mut body)
-                .map_err(crate::ser::Error::custom)?;
-            Encoder::from(VecWriter(out)).bytes(&body)?;
-        }
-
-        Header::Text(Some(len)) => {
-            let body = decoder.borrow_body(len)?;
-            let text =
-                core::str::from_utf8(body).map_err(|_| crate::ser::Error::msg("invalid UTF-8"))?;
-            Encoder::from(VecWriter(out)).text(text)?;
-        }
-        Header::Text(None) => {
-            let mut body = String::new();
-            decoder
-                .text_body(None, &mut body)
-                .map_err(crate::ser::Error::custom)?;
-            Encoder::from(VecWriter(out)).text(&body)?;
-        }
-
-        Header::Tag(t @ (tag::BIGPOS | tag::BIGNEG)) => {
-            let body_start = out.len();
-            let inner = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
-            canonicalize_wire_header(decoder, inner, out, order, zero, depth - 1, saw_neg_zero)?;
-            finalize_bignum_tag(out, body_start, t)?;
-        }
-        Header::Tag(t) => {
-            Encoder::from(VecWriter(out)).tag(t)?;
-            let inner = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
-            canonicalize_wire_header(decoder, inner, out, order, zero, depth - 1, saw_neg_zero)?;
-        }
-
-        Header::Array(Some(len)) => {
-            Encoder::from(VecWriter(out)).array(Some(len))?;
-            for _ in 0..len {
-                let elem = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
-                canonicalize_wire_header(decoder, elem, out, order, zero, depth - 1, saw_neg_zero)?;
-            }
-        }
-        Header::Array(None) => {
-            let header_pos = out.len();
-            out.push(0);
-            let mut count = 0usize;
-            loop {
-                match decoder.pull_slice().map_err(crate::ser::Error::custom)? {
-                    Header::Break => break,
-                    elem => {
-                        canonicalize_wire_header(
-                            decoder,
-                            elem,
-                            out,
-                            order,
-                            zero,
-                            depth - 1,
-                            saw_neg_zero,
-                        )?;
-                        count += 1;
-                    }
-                }
-            }
-            patch_definite_header(out, header_pos, 4, count);
-        }
-
-        Header::Map(len) => {
-            let mut arena = Vec::new();
-            let mut entries = Vec::with_capacity(len.unwrap_or(0).min(1024));
-            let mut has_neg_zero = false;
-            let mut remaining = len;
-
-            loop {
-                if remaining == Some(0) {
-                    break;
-                }
-                let key_header = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
-                if remaining.is_none() && key_header == Header::Break {
-                    break;
-                }
-                let key_start = arena.len();
-                let mut key_neg_zero = false;
-                canonicalize_wire_header(
-                    decoder,
-                    key_header,
-                    &mut arena,
-                    order,
-                    zero,
-                    depth - 1,
-                    &mut key_neg_zero,
-                )?;
-                let key_range = key_start..arena.len();
-                let equiv = if !zero && key_neg_zero {
-                    has_neg_zero = true;
-                    *saw_neg_zero = true;
-                    let equiv_start = arena.len();
-                    let key_copy = arena[key_range.clone()].to_vec();
-                    let mut ignored = false;
-                    canonicalize_wire_bytes(
-                        &key_copy,
-                        &mut arena,
-                        order,
-                        true,
-                        depth - 1,
-                        &mut ignored,
-                    )?;
-                    equiv_start..arena.len()
-                } else {
-                    key_range.clone()
-                };
-
-                let val_header = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
-                let val_start = arena.len();
-                canonicalize_wire_header(
-                    decoder,
-                    val_header,
-                    &mut arena,
-                    order,
-                    zero,
-                    depth - 1,
-                    saw_neg_zero,
-                )?;
-                let val_range = val_start..arena.len();
-                entries.push(MapEntry {
-                    key: key_range,
-                    equiv,
-                    val: val_range,
-                });
-                if let Some(n) = &mut remaining {
-                    *n -= 1;
-                }
-            }
-            finish_canonical_map(out, &arena, &mut entries, order, has_neg_zero)?;
-        }
-    }
-    Ok(())
+    Ok(false)
 }
 
 struct CanonicalSerializer<'a> {
@@ -723,6 +459,150 @@ impl<'a> CanonicalSerializer<'a> {
     fn with_depth(mut self, depth: usize) -> Self {
         self.depth = depth;
         self
+    }
+
+    // Signed zero changes key equality but must not change the transmitted
+    // bytes. Only keys containing -0 need a second encoding. Derive it from
+    // the bytes so a custom Serialize implementation is called exactly once.
+    #[inline]
+    fn key(
+        self,
+        encode: impl FnOnce(CanonicalSerializer<'_>) -> Result<(), crate::ser::Error>,
+    ) -> Result<Range<usize>, crate::ser::Error> {
+        let start = self.out.len();
+        let mut negative = false;
+        encode(CanonicalSerializer {
+            out: self.out,
+            scratch: self.scratch,
+            order: self.order,
+            depth: self.depth,
+            saw_neg_zero: &mut negative,
+        })?;
+        let key = start..self.out.len();
+        if negative {
+            self.normalize_zero(&key)?;
+        }
+        Ok(key)
+    }
+
+    #[cold]
+    fn normalize_zero(self, key: &Range<usize>) -> Result<(), crate::ser::Error> {
+        *self.saw_neg_zero = true;
+        let mut normalized = self.scratch.take_arena();
+        CanonicalSerializer {
+            out: &mut normalized,
+            scratch: self.scratch,
+            order: self.order,
+            depth: self.depth,
+            saw_neg_zero: &mut false,
+        }
+        .wire(&self.out[key.clone()], true)?;
+        self.out.extend_from_slice(&normalized);
+        self.scratch.put_arena(normalized);
+        Ok(())
+    }
+
+    fn wire(self, bytes: &[u8], zero: bool) -> Result<(), crate::ser::Error> {
+        let mut decoder = Decoder::from(bytes);
+        let header = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
+        self.wire_header(&mut decoder, header, zero)?;
+        if !decoder.is_exhausted() {
+            return Err(crate::ser::Error::msg("trailing data after raw CBOR item"));
+        }
+        Ok(())
+    }
+
+    // Walk wire headers directly so RawValue retains simple values such as
+    // undefined. Reuse the same map buffers as the serde path.
+    fn wire_header(
+        mut self,
+        decoder: &mut Decoder<&[u8]>,
+        header: Header,
+        zero: bool,
+    ) -> Result<(), crate::ser::Error> {
+        let next = self.check_depth()?;
+        let pos = self.out.len();
+        let mut enc = Encoder::from(VecWriter(&mut *self.out));
+        match header {
+            Header::Positive(x) => enc.positive(x)?,
+            Header::Negative(x) => enc.negative(x)?,
+            Header::Simple(x) => enc.simple(x)?,
+            Header::Float(x) => emit_canonical_float(self.out, x, zero, self.saw_neg_zero)?,
+            Header::Break => return Err(crate::ser::Error::msg("unexpected break")),
+            Header::Bytes(Some(len)) => enc.bytes(decoder.borrow_body(len)?)?,
+            Header::Text(Some(len)) => {
+                let text = core::str::from_utf8(decoder.borrow_body(len)?)
+                    .map_err(|_| crate::ser::Error::msg("invalid UTF-8"))?;
+                enc.text(text)?;
+            }
+            Header::Text(None) | Header::Bytes(None) => {
+                let text = matches!(header, Header::Text(_));
+                self.out.push(0);
+                loop {
+                    let len = match decoder.pull_slice().map_err(crate::ser::Error::custom)? {
+                        Header::Break => break,
+                        Header::Text(Some(n)) if text => n,
+                        Header::Bytes(Some(n)) if !text => n,
+                        _ => return Err(crate::ser::Error::msg("invalid string segment")),
+                    };
+                    let body = decoder.borrow_body(len)?;
+                    if text {
+                        core::str::from_utf8(body)
+                            .map_err(|_| crate::ser::Error::msg("invalid UTF-8"))?;
+                    }
+                    self.out.extend_from_slice(body);
+                }
+                let len = self.out.len() - pos - 1;
+                patch_definite_header(self.out, pos, if text { 3 } else { 2 }, len);
+            }
+            Header::Tag(t) => {
+                let bignum = matches!(t, tag::BIGPOS | tag::BIGNEG);
+                if !bignum {
+                    enc.tag(t)?;
+                }
+                let start = self.out.len();
+                let inner = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
+                self.sub(next).wire_header(decoder, inner, zero)?;
+                if bignum {
+                    finalize_bignum_tag(self.out, start, t)?;
+                }
+            }
+            Header::Array(len) => {
+                enc.array(Some(len.unwrap_or(0)))?;
+                let mut count = 0;
+                while len != Some(count) {
+                    let item = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
+                    if len.is_none() && item == Header::Break {
+                        break;
+                    }
+                    self.sub(next).wire_header(decoder, item, zero)?;
+                    count += 1;
+                }
+                if len.is_none() {
+                    patch_definite_header(self.out, pos, 4, count);
+                }
+            }
+            Header::Map(len) => {
+                let mut map = self.into_map(len.unwrap_or(0), next);
+                while len != Some(map.entries.len()) {
+                    let header = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
+                    if len.is_none() && header == Header::Break {
+                        break;
+                    }
+                    let key = map.key(|ser| ser.wire_header(decoder, header, zero))?;
+                    let header = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
+                    let start = map.arena.len();
+                    map.nested().wire_header(decoder, header, zero)?;
+                    map.entries.push(MapEntry {
+                        key,
+                        value_start: start,
+                        payload: map.arena.len(),
+                    });
+                }
+                map.finish()?;
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -769,6 +649,18 @@ impl<'a> CanonicalSerializer<'a> {
     }
 }
 
+// Preferred scalar encodings already satisfy deterministic encoding. Only
+// floats need extra work (NaN normalization and signed-zero tracking).
+macro_rules! preferred_scalars {
+    ($($method:ident($ty:ty)),+ $(,)?) => {$(
+        #[inline]
+        fn $method(self, v: $ty) -> Result<(), Self::Error> {
+            self.check_depth()?;
+            ser::Serializer::$method(&mut crate::ser::Serializer::from(VecWriter(self.out)), v)
+        }
+    )+};
+}
+
 impl<'a> ser::Serializer for CanonicalSerializer<'a> {
     type Ok = ();
     type Error = crate::ser::Error;
@@ -781,141 +673,10 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
     type SerializeStruct = CanonicalStruct<'a>;
     type SerializeStructVariant = CanonicalStruct<'a>;
 
-    #[inline]
-    fn serialize_bool(self, v: bool) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        Encoder::from(VecWriter(self.out)).simple(if v { simple::TRUE } else { simple::FALSE })?;
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i8(self, v: i8) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        if v >= 0 {
-            if v <= 23 {
-                self.out.push(v as u8);
-            } else {
-                self.out.extend_from_slice(&[24, v as u8]);
-            }
-        } else {
-            let n = (v ^ !0) as u8;
-            if n <= 23 {
-                self.out.push(0x20 | n);
-            } else {
-                self.out.extend_from_slice(&[0x38, n]);
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i16(self, v: i16) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        let mut enc = Encoder::from(VecWriter(self.out));
-        if v >= 0 {
-            enc.push_u16(0, v as u16)?;
-        } else {
-            enc.push_u16(1, (v ^ !0) as u16)?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i32(self, v: i32) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        let mut enc = Encoder::from(VecWriter(self.out));
-        if v >= 0 {
-            enc.push_u32(0, v as u32)?;
-        } else {
-            enc.push_u32(1, (v ^ !0) as u32)?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i64(self, v: i64) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        let mut enc = Encoder::from(VecWriter(self.out));
-        if v < 0 {
-            enc.negative((v ^ !0) as u64)?;
-        } else {
-            enc.positive(v as u64)?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i128(self, v: i128) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        let mut enc = Encoder::from(VecWriter(self.out));
-        if v >= 0 {
-            if let Ok(n) = u64::try_from(v) {
-                enc.positive(n)?;
-                return Ok(());
-            }
-            let bytes = (v as u128).to_be_bytes();
-            let first = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
-            enc.tag(tag::BIGPOS)?;
-            enc.bytes(&bytes[first..])?;
-        } else {
-            let inv = (v as u128) ^ !0;
-            if let Ok(n) = u64::try_from(inv) {
-                enc.negative(n)?;
-                return Ok(());
-            }
-            let bytes = inv.to_be_bytes();
-            let first = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
-            enc.tag(tag::BIGNEG)?;
-            enc.bytes(&bytes[first..])?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_u8(self, v: u8) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        if v <= 23 {
-            self.out.push(v);
-        } else {
-            self.out.extend_from_slice(&[24, v]);
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_u16(self, v: u16) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        Encoder::from(VecWriter(self.out)).push_u16(0, v)?;
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_u32(self, v: u32) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        Encoder::from(VecWriter(self.out)).push_u32(0, v)?;
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_u64(self, v: u64) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        Encoder::from(VecWriter(self.out)).positive(v)?;
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_u128(self, v: u128) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        let mut enc = Encoder::from(VecWriter(self.out));
-        if let Ok(n) = u64::try_from(v) {
-            enc.positive(n)?;
-            return Ok(());
-        }
-        let bytes = v.to_be_bytes();
-        let first = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
-        enc.tag(tag::BIGPOS)?;
-        enc.bytes(&bytes[first..])?;
-        Ok(())
+    preferred_scalars! {
+        serialize_bool(bool), serialize_char(char), serialize_str(&str), serialize_bytes(&[u8]),
+        serialize_i8(i8), serialize_i16(i16), serialize_i32(i32), serialize_i64(i64), serialize_i128(i128),
+        serialize_u8(u8), serialize_u16(u16), serialize_u32(u32), serialize_u64(u64), serialize_u128(u128),
     }
 
     #[inline]
@@ -928,26 +689,6 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
     fn serialize_f64(self, v: f64) -> Result<(), crate::ser::Error> {
         self.check_depth()?;
         emit_canonical_float(self.out, v, false, self.saw_neg_zero)
-    }
-
-    #[inline]
-    fn serialize_char(self, v: char) -> Result<(), crate::ser::Error> {
-        let mut buf = [0u8; 4];
-        self.serialize_str(v.encode_utf8(&mut buf))
-    }
-
-    #[inline]
-    fn serialize_str(self, v: &str) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        Encoder::from(VecWriter(self.out)).text(v)?;
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_bytes(self, v: &[u8]) -> Result<(), crate::ser::Error> {
-        self.check_depth()?;
-        Encoder::from(VecWriter(self.out)).bytes(v)?;
-        Ok(())
     }
 
     #[inline]
@@ -1001,16 +742,7 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
     ) -> Result<(), crate::ser::Error> {
         if name == crate::raw::NAME {
             return value.serialize(crate::raw::RawBytesSerializer {
-                write: |bytes: &[u8]| {
-                    canonicalize_wire_bytes(
-                        bytes,
-                        self.out,
-                        self.order,
-                        false,
-                        self.depth,
-                        self.saw_neg_zero,
-                    )
-                },
+                write: |bytes: &[u8]| self.wire(bytes, false),
             });
         }
 
@@ -1345,23 +1077,61 @@ struct CanonicalMap<'a> {
     saw_neg_zero: &'a mut bool,
     arena: Vec<u8>,
     entries: Vec<MapEntry>,
-    pending_key: Option<(Range<usize>, Range<usize>)>,
+    pending_key: Option<Range<usize>>,
     has_neg_zero: bool,
 }
 
 impl CanonicalMap<'_> {
     #[inline]
+    fn nested(&mut self) -> CanonicalSerializer<'_> {
+        CanonicalSerializer {
+            out: &mut self.arena,
+            scratch: self.scratch,
+            order: self.order,
+            depth: self.depth,
+            saw_neg_zero: self.saw_neg_zero,
+        }
+    }
+
+    #[inline]
+    fn key(
+        &mut self,
+        encode: impl FnOnce(CanonicalSerializer<'_>) -> Result<(), crate::ser::Error>,
+    ) -> Result<Range<usize>, crate::ser::Error> {
+        let key = self.nested().key(encode)?;
+        self.has_neg_zero |= key.end != self.arena.len();
+        Ok(key)
+    }
+
     fn finish(mut self) -> Result<(), crate::ser::Error> {
-        let res = finish_canonical_map(
-            self.out,
+        if self.pending_key.is_some() {
+            return Err(crate::ser::Error::msg(crate::ser::MISSING_MAP_VALUE));
+        }
+        let sorted = sort_entries(
             &self.arena,
             &mut self.entries,
             self.order,
             self.has_neg_zero,
-        );
+        )?;
+        Encoder::from(VecWriter(self.out)).map(Some(self.entries.len()))?;
+        if sorted {
+            self.out.extend_from_slice(&self.arena);
+        } else {
+            self.out.reserve(self.arena.len());
+            for entry in &self.entries {
+                if entry.key.end == entry.value_start {
+                    self.out
+                        .extend_from_slice(&self.arena[entry.key.start..entry.payload]);
+                } else {
+                    self.out.extend_from_slice(&self.arena[entry.key.clone()]);
+                    self.out
+                        .extend_from_slice(&self.arena[entry.value_start..entry.payload]);
+                }
+            }
+        }
         self.scratch.put_arena(self.arena);
         self.scratch.put_entries(self.entries);
-        res
+        Ok(())
     }
 }
 
@@ -1374,35 +1144,10 @@ impl ser::SerializeMap for CanonicalMap<'_> {
         &mut self,
         key: &T,
     ) -> Result<(), crate::ser::Error> {
-        let start = self.arena.len();
-        let mut key_neg_zero = false;
-        key.serialize(CanonicalSerializer {
-            out: &mut self.arena,
-            scratch: self.scratch,
-            order: self.order,
-            depth: self.depth,
-            saw_neg_zero: &mut key_neg_zero,
-        })?;
-        let key_range = start..self.arena.len();
-        let equiv = if key_neg_zero {
-            self.has_neg_zero = true;
-            *self.saw_neg_zero = true;
-            let equiv_start = self.arena.len();
-            let key_copy = self.arena[key_range.clone()].to_vec();
-            let mut ignored = false;
-            canonicalize_wire_bytes(
-                &key_copy,
-                &mut self.arena,
-                self.order,
-                true,
-                self.depth,
-                &mut ignored,
-            )?;
-            equiv_start..self.arena.len()
-        } else {
-            key_range.clone()
-        };
-        self.pending_key = Some((key_range, equiv));
+        if self.pending_key.is_some() {
+            return Err(crate::ser::Error::msg(crate::ser::MISSING_MAP_VALUE));
+        }
+        self.pending_key = Some(self.key(|ser| key.serialize(ser))?);
         Ok(())
     }
 
@@ -1411,20 +1156,17 @@ impl ser::SerializeMap for CanonicalMap<'_> {
         &mut self,
         value: &T,
     ) -> Result<(), crate::ser::Error> {
-        let (key, equiv) = self
+        let key = self
             .pending_key
             .take()
-            .ok_or_else(|| crate::ser::Error::msg("serialize_value called before serialize_key"))?;
+            .ok_or_else(|| crate::ser::Error::msg(crate::ser::MISSING_MAP_KEY))?;
         let val_start = self.arena.len();
-        value.serialize(CanonicalSerializer {
-            out: &mut self.arena,
-            scratch: self.scratch,
-            order: self.order,
-            depth: self.depth,
-            saw_neg_zero: self.saw_neg_zero,
-        })?;
-        let val = val_start..self.arena.len();
-        self.entries.push(MapEntry { key, equiv, val });
+        value.serialize(self.nested())?;
+        self.entries.push(MapEntry {
+            key,
+            value_start: val_start,
+            payload: self.arena.len(),
+        });
         Ok(())
     }
 
@@ -1466,18 +1208,11 @@ impl CanonicalStruct<'_> {
                 }
                 let key_range = key_start..map.arena.len();
                 let val_start = map.arena.len();
-                value.serialize(CanonicalSerializer {
-                    out: &mut map.arena,
-                    scratch: map.scratch,
-                    order: map.order,
-                    depth: map.depth,
-                    saw_neg_zero: map.saw_neg_zero,
-                })?;
-                let val_range = val_start..map.arena.len();
+                value.serialize(map.nested())?;
                 map.entries.push(MapEntry {
-                    equiv: key_range.clone(),
                     key: key_range,
-                    val: val_range,
+                    value_start: val_start,
+                    payload: map.arena.len(),
                 });
                 Ok(())
             }
@@ -1529,70 +1264,4 @@ impl ser::SerializeStructVariant for CanonicalStruct<'_> {
     fn end(self) -> Result<(), crate::ser::Error> {
         self.finish()
     }
-}
-
-fn encode<W: crate::io::Write>(
-    value: &Value,
-    enc: &mut crate::core::Encoder<W>,
-    order: KeyOrder,
-    zero: bool,
-    depth: usize,
-) -> Result<(), crate::ser::Error> {
-    if depth == 0 {
-        return Err(crate::ser::Error::msg("recursion limit exceeded"));
-    }
-    match value {
-        Value::Integer(integer) => {
-            let integer = i128::from(*integer);
-            if integer < 0 {
-                enc.negative((-1 - integer) as u64)?;
-            } else {
-                enc.positive(integer as u64)?;
-            }
-        }
-        Value::Bytes(bytes) => enc.bytes(bytes)?,
-        Value::Text(text) => enc.text(text)?,
-        Value::Bool(value) => enc.simple(if *value { 21 } else { 20 })?,
-        Value::Null => enc.simple(22)?,
-        Value::Simple(value) => enc.simple(value.value())?,
-        Value::Float(value) => enc.float(if value.is_nan() {
-            f64::NAN
-        } else if zero && *value == 0.0 {
-            0.0
-        } else {
-            *value
-        })?,
-        Value::Tag(tag @ (2 | 3), inner) if matches!(inner.as_ref(), Value::Bytes(_)) => {
-            let Value::Bytes(bytes) = inner.as_ref() else {
-                unreachable!()
-            };
-            let first = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
-            let bytes = &bytes[first..];
-            if let Some(integer) = small_bignum(*tag, bytes) {
-                encode(&Value::Integer(integer), enc, order, zero, depth)?;
-            } else {
-                enc.tag(*tag)?;
-                enc.bytes(bytes)?;
-            }
-        }
-        Value::Tag(tag, inner) => {
-            enc.tag(*tag)?;
-            encode(inner, enc, order, zero, depth - 1)?;
-        }
-        Value::Array(items) => {
-            enc.array(Some(items.len()))?;
-            for item in items {
-                encode(item, enc, order, zero, depth - 1)?;
-            }
-        }
-        Value::Map(pairs) => {
-            let (arena, entries) = ordered(pairs, order, zero, depth - 1)?;
-            enc.map(Some(entries.len()))?;
-            for entry in entries {
-                enc.write_all(&arena[entry.encoded])?;
-                encode(entry.value, enc, order, zero, depth - 1)?;
-            }
-        }
-    }
-    Ok(())
 }

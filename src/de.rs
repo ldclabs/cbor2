@@ -247,6 +247,12 @@ pub trait Source: sealed::Sealed {
 /// borrow from.
 #[cfg(feature = "alloc")]
 pub trait BorrowSource<'de>: Source {
+    // Take an entire short text item, most commonly a struct field name.
+    #[doc(hidden)]
+    #[inline]
+    fn short_text(&mut self) -> Option<&'de str> {
+        None
+    }
     // Borrow `len` body bytes from the input, if this source can. `None`
     // means the caller must copy the body through `bytes_body`/`text_body`.
     #[doc(hidden)]
@@ -353,8 +359,7 @@ impl<R: Read> Source for ReaderSource<R> {
         }
         self.decoder.reader_mut().record = Some(record);
         let mut scratch = [0u8; SKIP_CHUNK];
-        let result =
-            validate_item::<_, true>(&mut ReaderScan(&mut self.decoder, &mut scratch), recurse);
+        let result = validate_capture(&mut ReaderScan(&mut self.decoder, &mut scratch), recurse);
         let bytes = self.decoder.reader_mut().record.take().unwrap_or_default();
         result.map(|()| bytes)
     }
@@ -473,13 +478,30 @@ impl Source for SliceSource<'_> {
 
     fn capture(&mut self, recurse: usize) -> Result<Vec<u8>, Error> {
         let start = self.0.offset();
-        validate_item::<_, true>(&mut self.0, recurse)?;
+        validate_capture(&mut self.0, recurse)?;
         Ok(self.1[start..self.0.offset()].to_vec())
     }
 }
 
 #[cfg(feature = "alloc")]
 impl<'de> BorrowSource<'de> for SliceSource<'de> {
+    #[inline]
+    fn short_text(&mut self) -> Option<&'de str> {
+        if self.0.has_pushback() {
+            return None;
+        }
+        let (&first, body) = self.1.get(self.0.offset()..)?.split_first()?;
+        let len = first.wrapping_sub(0x60);
+        if len > 23 {
+            return None;
+        }
+        // Fall back without consuming anything on malformed input, keeping
+        // the regular decoder's exact error kind and offset.
+        let text = core::str::from_utf8(body.get(..usize::from(len))?).ok()?;
+        self.0.borrow_body(1 + text.len()).ok()?;
+        Some(text)
+    }
+
     #[inline]
     fn borrow_body(&mut self, len: usize) -> Option<Result<&'de [u8], crate::io::Error>> {
         Some(self.0.borrow_body(len))
@@ -627,6 +649,38 @@ impl<S: Source> Deserializer<S> {
     #[inline]
     pub fn offset(&self) -> usize {
         self.source.offset()
+    }
+
+    /// Captures consecutive raw items in one validating pass per item.
+    ///
+    /// Each item retains its exact bytes, including non-preferred headers.
+    /// The iterator stops at EOF or after the first error. The configured
+    /// recursion limit is capped by the limit for [`crate::RawValue`].
+    ///
+    /// ```rust
+    /// let mut items = cbor2::de::Deserializer::from_slice(&[0x18, 1, 2]).into_raw_iter();
+    /// assert_eq!(items.next().unwrap().unwrap().as_bytes(), [0x18, 1]);
+    /// assert_eq!(items.next().unwrap().unwrap().as_bytes(), [2]);
+    /// assert!(items.next().is_none());
+    /// ```
+    pub fn into_raw_iter(mut self) -> impl Iterator<Item = Result<crate::RawValue, Error>> {
+        let mut done = false;
+        core::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let start = self.offset();
+            let result = crate::RawValue::capture(&mut self.source, self.recurse);
+            if let Err(err) = &result {
+                done = true;
+                if matches!(err, Error::Io(e) if e.kind() == crate::io::ErrorKind::UnexpectedEof)
+                    && self.offset() == start
+                {
+                    return None;
+                }
+            }
+            Some(result)
+        })
     }
 
     #[inline]
@@ -1021,6 +1075,9 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
     }
 
     fn deserialize_str<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if let Some(text) = self.source.short_text() {
+            return visitor.visit_borrowed_str(text);
+        }
         self.with_header(false, |me, header, _| match header {
             Header::Text(len) => {
                 let offset = me.source.offset();
@@ -1031,6 +1088,9 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
     }
 
     fn deserialize_string<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        if let Some(text) = self.source.short_text() {
+            return visitor.visit_borrowed_str(text);
+        }
         self.with_header(false, |me, header, _| match header {
             Header::Text(len) => me.visit_string(len, visitor),
             header => Err(header.expected("string")),
@@ -1128,6 +1188,9 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
         self,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
+        if let Some(text) = self.source.short_text() {
+            return visitor.visit_borrowed_str(text);
+        }
         self.with_header(false, |me, header, offset| match header {
             Header::Text(len) => me.visit_str(len, offset, visitor),
             Header::Bytes(len) => me.visit_bytes(len, visitor),
@@ -1506,6 +1569,21 @@ impl<'de, S: BorrowSource<'de>> de::SeqAccess<'de> for Access<'_, S> {
 }
 
 #[cfg(feature = "alloc")]
+#[inline]
+pub(crate) fn integer_field<'de, K: de::DeserializeSeed<'de>, E: de::Error>(
+    seed: K,
+    keys: &str,
+    cursor: &mut crate::ser::KeyCursor,
+    key: i128,
+) -> Result<Option<K::Value>, E> {
+    let mut buf = [0u8; 32];
+    let field = crate::ser::field_for_key_cursor(keys, cursor, key)
+        .unwrap_or_else(|| crate::ser::format_int_key(key, &mut buf));
+    seed.deserialize(de::value::StrDeserializer::new(field))
+        .map(Some)
+}
+
+#[cfg(feature = "alloc")]
 struct ObjectAccess<'a, S> {
     base: Access<'a, S>,
     pending_value: bool,
@@ -1538,17 +1616,7 @@ impl<'de, S: BorrowSource<'de>> de::MapAccess<'de> for ObjectAccess<'_, S> {
             } else {
                 i128::from(value)
             };
-            return match crate::ser::field_for_key_cursor(self.keys, &mut self.key_cursor, key) {
-                Some(field) => seed
-                    .deserialize(de::value::StrDeserializer::new(field))
-                    .map(Some),
-                None => {
-                    let mut buf = [0u8; 32];
-                    let placeholder = crate::ser::format_int_key(key, &mut buf);
-                    seed.deserialize(de::value::StrDeserializer::new(placeholder))
-                        .map(Some)
-                }
-            };
+            return integer_field(seed, self.keys, &mut self.key_cursor, key);
         }
         self.base.de.with_header(false, |me, header, _| {
             let key = match header {
@@ -1559,17 +1627,7 @@ impl<'de, S: BorrowSource<'de>> de::MapAccess<'de> for ObjectAccess<'_, S> {
                     return seed.deserialize(me).map(Some);
                 }
             };
-            match crate::ser::field_for_key_cursor(self.keys, &mut self.key_cursor, key) {
-                Some(field) => seed
-                    .deserialize(de::value::StrDeserializer::new(field))
-                    .map(Some),
-                None => {
-                    let mut buf = [0u8; 32];
-                    let placeholder = crate::ser::format_int_key(key, &mut buf);
-                    seed.deserialize(de::value::StrDeserializer::new(placeholder))
-                        .map(Some)
-                }
-            }
+            integer_field(seed, self.keys, &mut self.key_cursor, key)
         })
     }
     #[inline]
@@ -1892,7 +1950,13 @@ pub fn validate<R: Read>(reader: R) -> Result<(), Error> {
 pub fn validate_slice(slice: &[u8]) -> Result<(), Error> {
     let mut decoder = Decoder::from(slice);
     validate_item::<_, false>(&mut decoder, DEFAULT_RECURSION_LIMIT)?;
-    expect_eof(&mut decoder)
+    if decoder.offset() != slice.len() {
+        return Err(Error::semantic(
+            decoder.offset(),
+            "trailing data after the item",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "alloc")]
@@ -1918,6 +1982,10 @@ pub(crate) fn expect_eof<R: Read>(decoder: &mut Decoder<R>) -> Result<(), Error>
 const SKIP_CHUNK: usize = 1024;
 
 trait ScanSource {
+    #[inline]
+    fn skip_scalars(&mut self, _max: usize) -> usize {
+        0
+    }
     fn offset(&self) -> usize;
     fn pull(&mut self) -> Result<Header, crate::core::Error>;
     fn skip_bytes(&mut self, len: usize) -> Result<(), Error>;
@@ -1950,6 +2018,10 @@ impl<R: Read> ScanSource for ReaderScan<'_, R> {
 
 impl ScanSource for Decoder<&[u8]> {
     #[inline]
+    fn skip_scalars(&mut self, max: usize) -> usize {
+        Decoder::skip_scalars(self, max)
+    }
+    #[inline]
     fn offset(&self) -> usize {
         Decoder::offset(self)
     }
@@ -1974,6 +2046,17 @@ impl ScanSource for Decoder<&[u8]> {
     }
 }
 
+// The default budget counts every item, including scalars. A smaller
+// remaining typed budget also allows a scalar just inside its last wrapper.
+#[cfg(feature = "alloc")]
+fn validate_capture(source: &mut impl ScanSource, depth: usize) -> Result<(), Error> {
+    if depth == DEFAULT_RECURSION_LIMIT {
+        validate_item::<_, false>(source, depth)
+    } else {
+        validate_item::<_, true>(source, depth)
+    }
+}
+
 // Typed deserialization budgets wrappers: after the final array, map or
 // tag, a scalar is still permitted. Exact-item validation retains its existing
 // item-depth boundary. Both modes walk skipped and captured data identically.
@@ -1985,6 +2068,25 @@ fn validate_item<S: ScanSource, const LEAF_AT_LIMIT: bool>(
     let offset = source.offset();
     let header = source.pull()?;
     validate_header::<S, LEAF_AT_LIMIT>(source, header, offset, depth)
+}
+
+#[inline]
+fn validate_children<S: ScanSource, const LEAF_AT_LIMIT: bool>(
+    source: &mut S,
+    depth: usize,
+    count: usize,
+) -> Result<(), Error> {
+    // Probe once per container. Repeated probes cost more than they save
+    // for ordinary maps with text keys.
+    let skipped = if count >= 4 && (depth > 0 || LEAF_AT_LIMIT) {
+        source.skip_scalars(count)
+    } else {
+        0
+    };
+    for _ in skipped..count {
+        validate_item::<S, LEAF_AT_LIMIT>(source, depth)?;
+    }
+    Ok(())
 }
 
 fn validate_header<S: ScanSource, const LEAF_AT_LIMIT: bool>(
@@ -2035,12 +2137,7 @@ fn validate_header<S: ScanSource, const LEAF_AT_LIMIT: bool>(
         },
 
         Header::Array(len) => match len {
-            Some(len) => {
-                for _ in 0..len {
-                    validate_item::<S, LEAF_AT_LIMIT>(source, depth - 1)?;
-                }
-                Ok(())
-            }
+            Some(len) => validate_children::<S, LEAF_AT_LIMIT>(source, depth - 1, len),
             None => loop {
                 let offset = source.offset();
                 match source.pull()? {
@@ -2053,13 +2150,11 @@ fn validate_header<S: ScanSource, const LEAF_AT_LIMIT: bool>(
         },
 
         Header::Map(len) => match len {
-            Some(len) => {
-                for _ in 0..len {
-                    validate_item::<S, LEAF_AT_LIMIT>(source, depth - 1)?; // key
-                    validate_item::<S, LEAF_AT_LIMIT>(source, depth - 1)?; // value
-                }
-                Ok(())
-            }
+            Some(len) => validate_children::<S, LEAF_AT_LIMIT>(
+                source,
+                depth - 1,
+                len.checked_mul(2).ok_or(Error::Syntax(offset))?,
+            ),
             None => {
                 let mut expecting_value = false;
                 loop {
@@ -2104,32 +2199,38 @@ fn check_utf8_body<R: Read>(
     len: usize,
     scratch: &mut [u8; SKIP_CHUNK],
 ) -> Result<(), Error> {
-    let offset = decoder.offset();
-    let mut carry = 0usize;
-    let mut remaining = len;
+    utf8_chunks(decoder, len, scratch, |_| {})
+}
 
+pub(crate) fn utf8_chunks<R: Read>(
+    decoder: &mut Decoder<R>,
+    len: usize,
+    scratch: &mut [u8],
+    mut visit: impl FnMut(&str),
+) -> Result<(), Error> {
+    debug_assert!(scratch.len() >= 4);
+    let offset = decoder.offset();
+    let mut carry = 0;
+    let mut remaining = len;
     while remaining > 0 {
         let n = remaining.min(scratch.len() - carry);
         decoder.read_exact(&mut scratch[carry..carry + n])?;
         remaining -= n;
         let filled = carry + n;
-
         match core::str::from_utf8(&scratch[..filled]) {
-            Ok(..) => carry = 0,
-            Err(err) => {
-                // An incomplete character is only acceptable while more
-                // body bytes are coming.
-                if err.error_len().is_some() || remaining == 0 {
-                    return Err(Error::Syntax(offset));
-                }
-
+            Ok(text) => {
+                visit(text);
+                carry = 0;
+            }
+            Err(err) if err.error_len().is_none() && remaining > 0 => {
                 let valid = err.valid_up_to();
+                visit(core::str::from_utf8(&scratch[..valid]).expect("valid UTF-8 prefix"));
                 scratch.copy_within(valid..filled, 0);
                 carry = filled - valid;
             }
+            Err(_) => return Err(Error::Syntax(offset)),
         }
     }
-
     Ok(())
 }
 

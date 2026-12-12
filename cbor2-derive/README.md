@@ -121,6 +121,11 @@ collides with a declared field name, alias, or registered integer label. The bin
 adapter uses cbor2's raw-item protocol; other binary serializers are not
 supported. Human-readable formats keep the ordinary serde representation.
 
+With `#[serde(tag = "kind")]` and `#[serde(flatten)]`, the discriminator
+appears once in the CBOR map. The decoder accepts an omitted discriminator
+and leaves it out of the extension map. Duplicate discriminators and
+extension keys that reuse the name are errors.
+
 Flattening an inner struct uses serde's field names; it does not inherit the
 inner type's `Cbor::KEYS`, tag or array shape. Declare registered keys on the
 outer struct and use a flattened map for extension labels. For example,

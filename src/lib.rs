@@ -658,37 +658,6 @@ pub mod __private {
         value
     }
 
-    fn key_text(mut key: &Value) -> Option<&str> {
-        loop {
-            match key {
-                Value::Tag(.., inner) => key = inner,
-                Value::Text(text) => return Some(text),
-                _ => return None,
-            }
-        }
-    }
-
-    fn key_integer(mut key: &Value) -> Option<i128> {
-        loop {
-            match key {
-                Value::Tag(.., inner) => key = inner,
-                Value::Integer(int) => return Some(i128::from(*int)),
-                _ => return None,
-            }
-        }
-    }
-
-    fn integer_for_field(keys: &[(&'static str, i128)], name: &str) -> Option<Integer> {
-        keys.iter()
-            .find_map(|(field, key)| (*field == name).then_some(*key))
-            .and_then(|key| Integer::try_from(key).ok())
-    }
-
-    fn field_for_integer(keys: &[(&'static str, i128)], key: i128) -> Option<&'static str> {
-        keys.iter()
-            .find_map(|(field, field_key)| (*field_key == key).then_some(*field))
-    }
-
     pub fn __cbor2_flatten_serialize(
         value: Value,
         tag: Option<u64>,
@@ -701,7 +670,11 @@ pub mod __private {
         };
 
         for (key, _) in &mut entries {
-            let mapped = key_text(key).and_then(|name| integer_for_field(keys, name));
+            let mapped = value::untag(key).as_text().and_then(|name| {
+                keys.iter()
+                    .find(|(field, _)| *field == name)
+                    .and_then(|&(_, key)| Integer::try_from(key).ok())
+            });
             if let Some(integer) = mapped {
                 *key = Value::Integer(integer);
             }
@@ -725,7 +698,9 @@ pub mod __private {
         };
 
         for (key, _) in &mut entries {
-            let mapped = key_integer(key).and_then(|key| field_for_integer(keys, key));
+            let mapped = value::untag(key)
+                .as_integer()
+                .and_then(|n| crate::flatten::registered(keys, n.into()));
             if let Some(field) = mapped {
                 *key = Value::Text(String::from(field));
             }

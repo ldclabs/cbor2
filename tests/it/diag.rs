@@ -361,3 +361,23 @@ fn value_debug_is_indented_diagnostic_notation() {
     use std::fmt::Write as _;
     assert!(write!(FailFmt, "{:?}", Value::Null).is_err());
 }
+
+#[test]
+fn decimal_bignums_round_trip_word_boundaries_and_carry() {
+    for len in [0, 1, 15, 16, 17, 18, 19, 20, 31, 32, 65, 256, 1024] {
+        for tag in [2, 3] {
+            for byte in [0x00, 0x01, 0xfa, 0xff] {
+                let item = Value::Tag(tag, Box::new(Value::Bytes(vec![byte; len])));
+                let decimal = item.to_string();
+                assert_eq!(
+                    decimal,
+                    cbor2::to_cdn(cbor2::to_vec(&item).unwrap().as_slice()).unwrap()
+                );
+                assert_eq!(
+                    cbor2::cdn_to_vec(&decimal).unwrap(),
+                    cbor2::to_canonical_vec(&item).unwrap()
+                );
+            }
+        }
+    }
+}

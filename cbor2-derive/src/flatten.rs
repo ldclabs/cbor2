@@ -16,7 +16,7 @@ pub(super) fn fields(
     type_name: &str,
     entries: &[Entry],
 ) -> Expansion {
-    let declared_names: Vec<String> = fields
+    let mut declared_names: Vec<String> = fields
         .iter()
         .filter(|f| f.attrs.flatten.is_none() && f.attrs.skip.is_none())
         .flat_map(|f| {
@@ -31,6 +31,11 @@ pub(super) fn fields(
             names
         })
         .collect();
+    // A discriminator belongs to the container, including when the first
+    // field is itself flattened. Reserve its name against extension keys.
+    if let Some((name, _)) = &serde.tag {
+        declared_names.push(name.clone());
+    }
 
     // Container attributes can delegate directly to another type. Apply the
     // field adapter only in directions that use this struct's fields.
@@ -50,11 +55,14 @@ pub(super) fn fields(
         expansion.serialize = Some(serialize);
     }
     if !transparent && serde.from.is_none() && serde.try_from.is_none() {
+        // A Rust type name cannot start with NUL. Pass the discriminator
+        // through the private shadow name, keeping the 1.2.0 call signature.
+        let name = serde.tag.as_ref().map(|(name, _)| format!("\0{name}"));
         let (helpers, deserialize) = deserialize_fields(
             shadow,
             fields,
             runtime,
-            type_name,
+            name.as_deref().unwrap_or(type_name),
             &declared_names,
             serde.deny_unknown_fields,
         );
@@ -140,18 +148,31 @@ fn serialize_fields(
     let mut offset = 0;
     let mut group_shadows = Vec::new();
     let mut encode_groups = Vec::new();
-    for run in runs {
+    // When extensions come first, give the discriminator a declared group
+    // of its own so the collision check never rejects the generated key.
+    let tag_first = has_serde_tag
+        && fields
+            .iter()
+            .find(|f| !f.attrs.skip_serializing)
+            .is_some_and(|f| f.attrs.flatten.is_some());
+    for (index, run) in tag_first
+        .then_some(&fields[..0])
+        .into_iter()
+        .chain(runs)
+        .enumerate()
+    {
         let start = offset;
         offset += run.len();
         let skipped = run.iter().all(|f| f.attrs.skip_serializing);
         // Keep one group for the discriminator if every field is skipped.
-        let tag_only = has_serde_tag && group_shadows.is_empty() && offset == fields.len();
+        let tag_only =
+            run.is_empty() || (has_serde_tag && group_shadows.is_empty() && offset == fields.len());
         if skipped && !tag_only {
             continue;
         }
         let is_extra = !skipped && run[0].attrs.flatten.is_some();
         let mut group = shadow.clone();
-        let group_ident = format_ident!("__CborGroup{}", start);
+        let group_ident = format_ident!("__CborGroup{}", index);
         group.ident = group_ident.clone();
         group.attrs.insert(
             0,

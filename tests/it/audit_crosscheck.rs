@@ -22,6 +22,10 @@ fn crosscheck_validators_raw_and_async_on_small_and_random_inputs() {
         let async_result = block_on(cbor2::async_io::read_item_with_limit(&mut source, 256));
         let async_valid = async_result.is_ok() && source.0.is_empty();
         assert_eq!(slice, async_valid, "async differs: {input:x?}");
+        let mut stream = cbor2::de::Deserializer::from_reader(input).into_raw_iter();
+        let first = stream.next().transpose();
+        let one = matches!(&first, Ok(Some(raw)) if raw.as_bytes() == input);
+        assert_eq!(slice, one, "raw stream differs: {input:x?}");
         if slice {
             let raw: cbor2::RawValue = cbor2::from_slice(input).unwrap();
             assert_eq!(raw.as_bytes(), input);
@@ -29,8 +33,19 @@ fn crosscheck_validators_raw_and_async_on_small_and_random_inputs() {
         }
     };
     check(&[]);
+    // Invalid UTF-8 and an overlong simple value in otherwise batchable
+    // scalar runs must still hit the regular parser and fail.
+    check(&[0x84, 0, 0x61, 0xff, 1, 2]);
+    check(&[0x84, 0, 0xf8, 0x17, 1, 2]);
     for a in 0..=255u8 {
         check(&[a]);
+        // Force the scalar batch scanner and exercise split arguments.
+        for width in [0, 1, 2, 4, 8] {
+            let mut array = vec![0x85, 0, a];
+            array.extend(std::iter::repeat_n(0x40, width));
+            array.extend([0x21, 0xf5, 0x17]);
+            check(&array);
+        }
     }
     for a in 0..=255u8 {
         for b in 0..=255u8 {
@@ -124,7 +139,7 @@ fn item(rng: &mut Rng, depth: u32, out: &mut Vec<u8>) {
         },
         kind @ 5..9 => {
             let (major, per_entry) = if kind < 7 { (4, 1) } else { (5, 2) };
-            let len = rng.below(4);
+            let len = rng.below(6);
             let indefinite = rng.below(3) == 0;
             if indefinite {
                 out.push(major << 5 | 31);

@@ -252,9 +252,9 @@ fn expand(item: TokenStream) -> syn::Result<TokenStream> {
     // would otherwise be dropped silently.
     if container.tag.is_some() || container.array.is_some() || !entries.is_empty() {
         if matches!(input.data, syn::Data::Struct(..)) {
-            if let Some(span) = serde.tag {
+            if let Some((_, span)) = &serde.tag {
                 bail!(
-                    span,
+                    *span,
                     "#[serde(tag = ...)] on a struct conflicts with #[cbor(...)] keys, \
                      tags or array shape"
                 );
@@ -1024,7 +1024,7 @@ struct SerdeAttrs {
     rename_rules: [Option<String>; 2],
     rename_all_fields: Option<proc_macro2::Span>,
     enum_repr: Option<proc_macro2::Span>,
-    tag: Option<proc_macro2::Span>,
+    tag: Option<(String, proc_macro2::Span)>,
     flatten: Option<proc_macro2::Span>,
     // Container shapes that bypass the container name — and with it the
     // marker carrying the declared tag, array shape and keys.
@@ -1206,7 +1206,9 @@ fn scan_serde(attrs: &[syn::Attribute]) -> SerdeAttrs {
             {
                 out.enum_repr = Some(meta.path.span());
                 if meta.path.is_ident("tag") {
-                    out.tag = Some(meta.path.span());
+                    let name: syn::LitStr = meta.value()?.parse()?;
+                    out.tag = Some((name.value(), meta.path.span()));
+                    return Ok(());
                 }
             }
 

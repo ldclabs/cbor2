@@ -326,24 +326,12 @@ impl KeyCursor {
         1u64 << (bucket & 63)
     }
 
+    // Derived tables are in declaration order. For the next field we know
+    // exactly where '=' should be, so only the short number needs scanning.
     #[inline(always)]
-    fn lookup<'a, const BY_NUMBER: bool, T>(
-        &mut self,
-        table: &'a str,
-        target: &[u8],
-        match_entry: impl Fn(&'a str) -> Option<T>,
-    ) -> Option<T> {
-        let bit = Self::bit(target);
-        if self.seen & bit == 0 {
-            let rest = &table[self.offset..];
-            let (entry, next) = rest.split_once(';').unwrap_or((rest, ""));
-            if let Some(mapped) = match_entry(entry) {
-                self.seen |= bit;
-                self.offset = table.len() - next.len();
-                return Some(mapped);
-            }
-        }
-        self.search::<BY_NUMBER, _>(table, bit, match_entry)
+    fn advance(&mut self, bit: u64, consumed: usize) {
+        self.seen |= bit;
+        self.offset += consumed;
     }
 
     #[inline(never)]
@@ -378,10 +366,24 @@ pub(crate) fn key_for_field_cursor(
     mut cursor: KeyCursor,
     field: &str,
 ) -> (Option<i128>, KeyCursor) {
-    if keys.is_empty() || field.contains('=') {
+    if keys.is_empty() || field.contains(['=', ';']) {
         return (None, cursor);
     }
-    let key = cursor.lookup::<false, _>(keys, field.as_bytes(), |entry| {
+    let bit = KeyCursor::bit(field.as_bytes());
+    if cursor.seen & bit == 0 {
+        let rest = &keys[cursor.offset..];
+        if let Some(number) = rest.strip_prefix(field).and_then(|s| s.strip_prefix('=')) {
+            let len = number
+                .bytes()
+                .position(|b| b == b';')
+                .unwrap_or(number.len());
+            if let Some(key) = canonical_int(&number[..len]) {
+                cursor.advance(bit, field.len() + 1 + len + usize::from(len < number.len()));
+                return (Some(key), cursor);
+            }
+        }
+    }
+    let key = cursor.search::<false, _>(keys, bit, |entry| {
         canonical_int(entry.strip_prefix(field)?.strip_prefix('=')?)
     });
     (key, cursor)
@@ -397,7 +399,22 @@ pub(crate) fn field_for_key_cursor<'a>(
 ) -> Option<&'a str> {
     let mut buf = [0u8; 40];
     let target = decimal(key, &mut buf);
-    cursor.lookup::<true, _>(keys, target, |entry| {
+    let bit = KeyCursor::bit(target);
+    if cursor.seen & bit == 0 {
+        let rest = &keys[cursor.offset..];
+        if let Some(i) = rest.bytes().position(|b| b == b'=' || b == b';') {
+            let bytes = rest.as_bytes();
+            let end = i + 1 + target.len();
+            if bytes[i] == b'='
+                && bytes.get(i + 1..end) == Some(target)
+                && matches!(bytes.get(end), None | Some(b';'))
+            {
+                cursor.advance(bit, end + usize::from(end < bytes.len()));
+                return Some(&rest[..i]);
+            }
+        }
+    }
+    cursor.search::<true, _>(keys, bit, |entry| {
         let (name, number) = entry.split_once('=')?;
         (number.as_bytes() == target).then_some(name)
     })
@@ -453,6 +470,12 @@ fn decimal(value: i128, buffer: &mut [u8; 40]) -> &[u8] {
 #[inline]
 fn canonical_int(decimal: &str) -> Option<i128> {
     let bytes = decimal.as_bytes();
+    match bytes {
+        [n @ b'0'..=b'9'] => return Some(i128::from(n - b'0')),
+        [b'-', n @ b'1'..=b'9'] => return Some(-i128::from(n - b'0')),
+        [a @ b'1'..=b'9', b @ b'0'..=b'9'] => return Some(i128::from((a - b'0') * 10 + b - b'0')),
+        _ => {}
+    }
     let (&first, rest) = bytes.split_first()?;
     let (negative, digits) = match first {
         b'-' => (true, rest),
@@ -522,7 +545,39 @@ impl<W: Write> From<Encoder<W>> for Serializer<W> {
     }
 }
 
+// Keep the input width visible to the optimizer so it can eliminate
+// unreachable branches of push_uint for narrow integer types.
+macro_rules! integers {
+    ($($signed:ident($i:ty)),+; $($unsigned:ident($u:ty)),+) => {
+        $(
+            #[inline]
+            fn $signed(self, v: $i) -> Result<(), Error> {
+                let n = if v < 0 { !v } else { v };
+                Ok(self.0.push_uint(u8::from(v < 0), n as u64)?)
+            }
+        )+
+        $(
+            #[inline]
+            fn $unsigned(self, v: $u) -> Result<(), Error> {
+                Ok(self.0.push_uint(0, u64::from(v))?)
+            }
+        )+
+    };
+}
+
 impl<W: Write> Serializer<W> {
+    #[inline]
+    fn push_wide(&mut self, negative: bool, n: u128) -> Result<(), Error> {
+        if let Ok(n) = u64::try_from(n) {
+            return Ok(self.0.push_uint(u8::from(negative), n)?);
+        }
+        self.0
+            .tag(if negative { tag::BIGNEG } else { tag::BIGPOS })?;
+        Ok(self
+            .0
+            .bytes(&n.to_be_bytes()[n.leading_zeros() as usize / 8..])?)
+    }
+
     // Writes a struct field key for a marked struct: an integer for fields
     // named in the container's key table (COSE-style), text otherwise.
     #[inline(always)]
@@ -562,65 +617,15 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
         })?)
     }
 
+    integers! {
+        serialize_i16(i16), serialize_i32(i32), serialize_i64(i64);
+        serialize_u16(u16), serialize_u32(u32), serialize_u64(u64)
+    }
+
     #[inline]
     fn serialize_i8(self, v: i8) -> Result<(), Error> {
-        if v >= 0 {
-            self.0.push_u8(0, v as u8)?;
-        } else {
-            self.0.push_u8(1, (v ^ !0) as u8)?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i16(self, v: i16) -> Result<(), Error> {
-        if v >= 0 {
-            self.0.push_u16(0, v as u16)?;
-        } else {
-            self.0.push_u16(1, (v ^ !0) as u16)?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i32(self, v: i32) -> Result<(), Error> {
-        if v >= 0 {
-            self.0.push_u32(0, v as u32)?;
-        } else {
-            self.0.push_u32(1, (v ^ !0) as u32)?;
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i64(self, v: i64) -> Result<(), Error> {
-        let _: () = match v.is_negative() {
-            false => self.0.positive(v as u64)?,
-            true => self.0.negative(v as u64 ^ !0)?,
-        };
-        Ok(())
-    }
-
-    #[inline]
-    fn serialize_i128(self, v: i128) -> Result<(), Error> {
-        let (tag, raw) = match v.is_negative() {
-            false => (tag::BIGPOS, v as u128),
-            true => (tag::BIGNEG, v as u128 ^ !0),
-        };
-
-        if let Ok(x) = u64::try_from(raw) {
-            let _: () = match tag {
-                tag::BIGPOS => self.0.positive(x)?,
-                _ => self.0.negative(x)?,
-            };
-            return Ok(());
-        }
-
-        let bytes = raw.to_be_bytes();
-        let first = raw.leading_zeros() as usize / 8;
-
-        self.0.tag(tag)?;
-        Ok(self.0.bytes(&bytes[first..])?)
+        let n = if v < 0 { !v } else { v };
+        Ok(self.0.push_u8(u8::from(v < 0), n as u8)?)
     }
 
     #[inline]
@@ -629,31 +634,15 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
     }
 
     #[inline]
-    fn serialize_u16(self, v: u16) -> Result<(), Error> {
-        Ok(self.0.push_u16(0, v)?)
-    }
-
-    #[inline]
-    fn serialize_u32(self, v: u32) -> Result<(), Error> {
-        Ok(self.0.push_u32(0, v)?)
-    }
-
-    #[inline]
-    fn serialize_u64(self, v: u64) -> Result<(), Error> {
-        Ok(self.0.positive(v)?)
+    fn serialize_i128(self, v: i128) -> Result<(), Error> {
+        let negative = v.is_negative();
+        let n = if negative { !v } else { v } as u128;
+        self.push_wide(negative, n)
     }
 
     #[inline]
     fn serialize_u128(self, v: u128) -> Result<(), Error> {
-        if let Ok(x) = u64::try_from(v) {
-            return self.serialize_u64(x);
-        }
-
-        let bytes = v.to_be_bytes();
-        let first = v.leading_zeros() as usize / 8;
-
-        self.0.tag(tag::BIGPOS)?;
-        Ok(self.0.bytes(&bytes[first..])?)
+        self.push_wide(false, v)
     }
 
     #[inline]
@@ -769,14 +758,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             self.0.reserve(hint.saturating_add(9));
         }
         self.0.array(length)?;
-        Ok(CollectionSerializer {
-            encoder: self,
-            ending: length.is_none(),
-            tag: false,
-            shape: StructShape::Map,
-            keys: "",
-            key_cursor: KeyCursor::default(),
-        })
+        Ok(CollectionSerializer::new(self, length.is_none()))
     }
 
     #[inline]
@@ -806,42 +788,24 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
     ) -> Result<Self::SerializeTupleVariant, Error> {
         if name == crate::tag::NAME && variant == crate::tag::TAGGED {
             return Ok(CollectionSerializer {
-                encoder: self,
-                ending: false,
-                tag: true,
-                shape: StructShape::Map,
-                keys: "",
-                key_cursor: KeyCursor::default(),
+                pending: Pending::Tag,
+                ..CollectionSerializer::new(self, false)
             });
         }
 
         self.0.map(Some(1))?;
         self.serialize_str(variant)?;
         self.0.array(Some(length))?;
-        Ok(CollectionSerializer {
-            encoder: self,
-            ending: false,
-            tag: false,
-            shape: StructShape::Map,
-            keys: "",
-            key_cursor: KeyCursor::default(),
-        })
+        Ok(CollectionSerializer::new(self, false))
     }
 
     #[inline]
     fn serialize_map(self, length: Option<usize>) -> Result<Self::SerializeMap, Error> {
         self.0.map(length)?;
-        Ok(CollectionSerializer {
-            encoder: self,
-            ending: length.is_none(),
-            tag: false,
-            shape: StructShape::Map,
-            keys: "",
-            key_cursor: KeyCursor::default(),
-        })
+        Ok(CollectionSerializer::new(self, length.is_none()))
     }
 
-    #[inline]
+    #[inline(always)]
     fn serialize_struct(
         self,
         name: &'static str,
@@ -863,12 +827,9 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             StructShape::Array => self.0.array(Some(length))?,
         }
         Ok(CollectionSerializer {
-            encoder: self,
-            ending: false,
-            tag: false,
             shape,
             keys,
-            key_cursor: KeyCursor::default(),
+            ..CollectionSerializer::new(self, false)
         })
     }
 
@@ -891,12 +852,9 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             StructShape::Array => self.0.array(Some(length))?,
         }
         Ok(CollectionSerializer {
-            encoder: self,
-            ending: false,
-            tag: false,
             shape,
             keys,
-            key_cursor: KeyCursor::default(),
+            ..CollectionSerializer::new(self, false)
         })
     }
 
@@ -994,11 +952,17 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
     }
 }
 
+enum Pending {
+    None,
+    Tag,
+    MapValue,
+}
+
 /// The serializer for CBOR arrays and maps.
 pub struct CollectionSerializer<'a, W> {
     encoder: &'a mut Serializer<W>,
     ending: bool,
-    tag: bool,
+    pending: Pending,
     // Structs may be marker-switched from maps to field-order arrays.
     shape: StructShape,
     // The `<field>=<key>` table of a marked struct (see [`STRUCT_MARKER`]);
@@ -1008,7 +972,19 @@ pub struct CollectionSerializer<'a, W> {
     key_cursor: KeyCursor,
 }
 
-impl<W: Write> CollectionSerializer<'_, W> {
+impl<'a, W: Write> CollectionSerializer<'a, W> {
+    #[inline(always)]
+    fn new(encoder: &'a mut Serializer<W>, ending: bool) -> Self {
+        Self {
+            encoder,
+            ending,
+            pending: Pending::None,
+            shape: StructShape::Map,
+            keys: "",
+            key_cursor: KeyCursor::default(),
+        }
+    }
+
     #[inline]
     fn end_inner(self) -> Result<(), Error> {
         if self.ending {
@@ -1069,13 +1045,13 @@ impl<W: Write> ser::SerializeTupleVariant for CollectionSerializer<'_, W> {
 
     #[inline]
     fn serialize_field<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
-        if !self.tag {
+        if !matches!(self.pending, Pending::Tag) {
             return value.serialize(&mut *self.encoder);
         }
 
         // The first field of the tag pseudo-variant is the tag number
         // itself; the second is serialized normally.
-        self.tag = false;
+        self.pending = Pending::None;
         match value.serialize(crate::tag::TagNumberSerializer) {
             Ok(x) => Ok(self.encoder.0.tag(x)?),
             Err(..) => Err(Error::msg("expected tag")),
@@ -1088,22 +1064,38 @@ impl<W: Write> ser::SerializeTupleVariant for CollectionSerializer<'_, W> {
     }
 }
 
+pub(crate) const MISSING_MAP_VALUE: &str = "missing map value";
+pub(crate) const MISSING_MAP_KEY: &str = "serialize_value called before serialize_key";
+
 impl<W: Write> ser::SerializeMap for CollectionSerializer<'_, W> {
     type Ok = ();
     type Error = Error;
 
     #[inline]
     fn serialize_key<U: ?Sized + ser::Serialize>(&mut self, key: &U) -> Result<(), Error> {
-        key.serialize(&mut *self.encoder)
+        if matches!(self.pending, Pending::MapValue) {
+            return Err(Error::msg(MISSING_MAP_VALUE));
+        }
+        key.serialize(&mut *self.encoder)?;
+        self.pending = Pending::MapValue;
+        Ok(())
     }
 
     #[inline]
     fn serialize_value<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
-        value.serialize(&mut *self.encoder)
+        if !matches!(self.pending, Pending::MapValue) {
+            return Err(Error::msg(MISSING_MAP_KEY));
+        }
+        value.serialize(&mut *self.encoder)?;
+        self.pending = Pending::None;
+        Ok(())
     }
 
     #[inline]
     fn end(self) -> Result<(), Error> {
+        if matches!(self.pending, Pending::MapValue) {
+            return Err(Error::msg(MISSING_MAP_VALUE));
+        }
         self.end_inner()
     }
 }
@@ -1146,16 +1138,7 @@ impl<W: Write> ser::SerializeStructVariant for CollectionSerializer<'_, W> {
         key: &'static str,
         value: &U,
     ) -> Result<(), Error> {
-        if self.shape == StructShape::Map {
-            if self.keys.is_empty() {
-                self.encoder.0.text(key)?;
-            } else {
-                self.key_cursor =
-                    self.encoder
-                        .push_mapped_field_key(self.keys, self.key_cursor, key)?;
-            }
-        }
-        value.serialize(&mut *self.encoder)
+        ser::SerializeStruct::serialize_field(self, key, value)
     }
 
     #[inline]

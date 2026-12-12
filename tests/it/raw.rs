@@ -151,3 +151,38 @@ fn json_round_trips_as_plain_bytes() {
         .to_string();
     assert!(msg.contains("syntax error"), "{msg}");
 }
+
+#[test]
+fn raw_sequence_preserves_headers_and_stops_at_the_first_error() {
+    use cbor2::de::Deserializer;
+    fn check(mut items: impl Iterator<Item = Result<RawValue, cbor2::de::Error>>, invalid: bool) {
+        assert_eq!(items.next().unwrap().unwrap().as_bytes(), [0x18, 1]);
+        assert_eq!(
+            items.next().unwrap().unwrap().as_bytes(),
+            [0x9f, 0xf7, 0xff]
+        );
+        if invalid {
+            assert!(items.next().unwrap().is_err());
+        }
+        assert!(items.next().is_none());
+        assert!(items.next().is_none());
+    }
+    for tail in [
+        vec![],
+        vec![0x18],
+        vec![0x62, 0xff, 0xfe, 1],
+        vec![0xff, 2],
+        vec![0x81; 257],
+    ] {
+        let mut stream = vec![0x18, 0x01, 0x9f, 0xf7, 0xff];
+        stream.extend(&tail);
+        check(
+            Deserializer::from_slice(&stream).into_raw_iter(),
+            !tail.is_empty(),
+        );
+        check(
+            Deserializer::from_reader(&stream[..]).into_raw_iter(),
+            !tail.is_empty(),
+        );
+    }
+}

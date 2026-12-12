@@ -1,6 +1,8 @@
 use alloc::{vec, vec::Vec};
 
-use serde::ser::{self, SerializeMap as _, SerializeSeq as _, SerializeTupleVariant as _};
+use serde::ser::{
+    self, Error as _, SerializeMap as _, SerializeSeq as _, SerializeTupleVariant as _,
+};
 
 use super::{Error, Integer, Value};
 use crate::ser::{KeyCursor, StructShape};
@@ -458,6 +460,9 @@ impl ser::SerializeMap for Serializer<Map> {
 
     #[inline]
     fn serialize_key<U: ?Sized + ser::Serialize>(&mut self, key: &U) -> Result<(), Error> {
+        if self.0.temp.is_some() {
+            return Err(ser::Error::custom(crate::ser::MISSING_MAP_VALUE));
+        }
         self.0.temp = Some(Value::serialized(key)?);
         Ok(())
     }
@@ -466,14 +471,11 @@ impl ser::SerializeMap for Serializer<Map> {
     fn serialize_value<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
         // Tolerate misbehaving Serialize implementations instead of
         // panicking; serde requires a key before every value.
-        let key = match self.0.temp.take() {
-            Some(key) => key,
-            None => {
-                return Err(ser::Error::custom(
-                    "serialize_value called before serialize_key",
-                ))
-            }
-        };
+        let key = self
+            .0
+            .temp
+            .take()
+            .ok_or_else(|| Error::custom(crate::ser::MISSING_MAP_KEY))?;
         let val = Value::serialized(value)?;
 
         self.0.data.push((key, val));
@@ -482,6 +484,9 @@ impl ser::SerializeMap for Serializer<Map> {
 
     #[inline]
     fn end(self) -> Result<Value, Error> {
+        if self.0.temp.is_some() {
+            return Err(ser::Error::custom(crate::ser::MISSING_MAP_VALUE));
+        }
         Ok(self.0.data.into())
     }
 }

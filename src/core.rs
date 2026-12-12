@@ -183,48 +183,20 @@ impl<W: Write> Encoder<W> {
         self.0.reserve(additional);
     }
 
+    // Keep byte arrays on the two-width path: widening u8 to u64 forces
+    // some optimizers to retain the larger branches in the inner loop.
+    #[inline]
+    pub(crate) fn push_u8(&mut self, major: u8, value: u8) -> Result<(), crate::io::Error> {
+        if value <= 23 {
+            self.0.write_byte((major << 5) | value)
+        } else {
+            self.0.write_all(&[(major << 5) | 24, value])
+        }
+    }
+
     // Each width writes a constant-length array: the compiler turns these
     // into fixed-size stores, which beats funneling every width through one
     // variable-length buffer.
-    #[inline]
-    pub(crate) fn push_u8(&mut self, major: u8, value: u8) -> Result<(), crate::io::Error> {
-        let prefix = major << 5;
-        if value <= 23 {
-            self.0.write_byte(prefix | value)
-        } else {
-            self.0.write_all(&[prefix | 24, value])
-        }
-    }
-
-    #[inline]
-    pub(crate) fn push_u16(&mut self, major: u8, value: u16) -> Result<(), crate::io::Error> {
-        let prefix = major << 5;
-        if value <= 23 {
-            self.0.write_byte(prefix | value as u8)
-        } else if value <= u8::MAX as u16 {
-            self.0.write_all(&[prefix | 24, value as u8])
-        } else {
-            let b = value.to_be_bytes();
-            self.0.write_all(&[prefix | 25, b[0], b[1]])
-        }
-    }
-
-    #[inline]
-    pub(crate) fn push_u32(&mut self, major: u8, value: u32) -> Result<(), crate::io::Error> {
-        let prefix = major << 5;
-        if value <= 23 {
-            self.0.write_byte(prefix | value as u8)
-        } else if value <= u8::MAX as u32 {
-            self.0.write_all(&[prefix | 24, value as u8])
-        } else if value <= u16::MAX as u32 {
-            let b = (value as u16).to_be_bytes();
-            self.0.write_all(&[prefix | 25, b[0], b[1]])
-        } else {
-            let b = value.to_be_bytes();
-            self.0.write_all(&[prefix | 26, b[0], b[1], b[2], b[3]])
-        }
-    }
-
     #[inline]
     pub(crate) fn push_uint(&mut self, major: u8, value: u64) -> Result<(), crate::io::Error> {
         let prefix = major << 5;
@@ -359,29 +331,31 @@ impl<W: Write> Encoder<W> {
     /// [`Header::Break`].
     #[inline]
     pub fn bytes(&mut self, value: &[u8]) -> Result<(), crate::io::Error> {
-        // Small bodies ride on the writer's own amortized growth; calling
-        // `reserve` for each of them costs more than it saves. A hint is
-        // only worthwhile when the body is large enough to skip growth
-        // steps.
-        if value.len() >= 1024 {
-            self.reserve(value.len().saturating_add(9));
-        }
-        self.push_len(2, Some(value.len()))?;
-        self.0.write_all(value)
+        self.string(2, value)
     }
 
     /// Writes a definite-length text string (header and body).
     ///
     /// When used as a segment inside [`Header::Text`]`(None)`, this writes one
     /// well-formed UTF-8 text segment.
-    #[inline]
+    #[inline(always)]
     pub fn text(&mut self, value: &str) -> Result<(), crate::io::Error> {
-        // See `bytes` for why only large bodies get a capacity hint.
-        if value.len() >= 1024 {
-            self.reserve(value.len().saturating_add(9));
+        self.string(3, value.as_bytes())
+    }
+
+    #[inline(always)]
+    fn string(&mut self, major: u8, value: &[u8]) -> Result<(), crate::io::Error> {
+        if value.len() <= 23 {
+            self.0.write_byte(major << 5 | value.len() as u8)?;
+        } else {
+            // Small bodies use amortized growth. Reserve header and body
+            // together for large strings to avoid a second allocation.
+            if value.len() >= 1024 {
+                self.reserve(value.len().saturating_add(9));
+            }
+            self.push_uint(major, value.len() as u64)?;
         }
-        self.push_len(3, Some(value.len()))?;
-        self.0.write_all(value.as_bytes())
+        self.0.write_all(value)
     }
 
     /// Writes raw bytes directly to the output.
@@ -430,11 +404,36 @@ impl<R: Read> From<R> for Decoder<R> {
     }
 }
 
+// Pass constant sizes to the underlying read so fixed-width arguments
+// compile to direct loads even for a generic reader. The callback supplies
+// exactly the requested bytes, either borrowed or in the last-header buffer.
+#[inline(always)]
+pub(crate) fn header_arg<'a>(
+    first: u8,
+    start: usize,
+    read: impl FnOnce(usize) -> Result<&'a [u8], Error>,
+) -> Result<(Option<u64>, usize), Error> {
+    Ok(match first & 31 {
+        n @ 0..=23 => (Some(u64::from(n)), 1),
+        24 => (Some(u64::from(read(1)?[0])), 2),
+        25 => (
+            Some(u64::from(u16::from_be_bytes(read(2)?.try_into().unwrap()))),
+            3,
+        ),
+        26 => (
+            Some(u64::from(u32::from_be_bytes(read(4)?.try_into().unwrap()))),
+            5,
+        ),
+        27 => (Some(u64::from_be_bytes(read(8)?.try_into().unwrap())), 9),
+        31 => (None, 1),
+        _ => return Err(Error::Syntax(start)),
+    })
+}
+
 #[inline]
 pub(crate) fn decode_header(first: u8, arg: Option<u64>, start: usize) -> Result<Header, Error> {
     let major = first >> 5;
-    let minor = first & 0b0001_1111;
-
+    let minor = first & 31;
     // On 64-bit targets every u64 length fits in usize; on smaller
     // targets an unrepresentable length is reported as a syntax error
     // (nothing that large could be read anyway).
@@ -479,6 +478,40 @@ pub(crate) fn decode_header(first: u8, arg: Option<u64>, start: usize) -> Result
     })
 }
 
+// Skip a run of scalar items whose argument bytes are already present.
+// Stop before incomplete or invalid headers so normal parsing reports the
+// original error and byte position. Used by slice scans and async framing.
+#[inline]
+pub(crate) fn scalar_prefix(bytes: &[u8], max: usize) -> (usize, usize) {
+    let mut end = 0;
+    let mut count = 0;
+    while end < bytes.len() && count < max {
+        let byte = bytes[end];
+        let len = match byte {
+            0..=23 | 0x20..=0x37 | 0xe0..=0xf7 => 1,
+            24..=27 | 0x38..=0x3b | 0xf9..=0xfb => 1 + (1 << ((byte & 31) - 24)),
+            0x40..=0x57 => 1 + usize::from(byte - 0x40),
+            0x60..=0x77 => {
+                let len = 1 + usize::from(byte - 0x60);
+                if len > bytes.len() - end
+                    || core::str::from_utf8(&bytes[end + 1..end + len]).is_err()
+                {
+                    break;
+                }
+                len
+            }
+            0xf8 if bytes.get(end + 1).is_some_and(|&v| v >= 32) => 2,
+            _ => break,
+        };
+        if len > bytes.len() - end {
+            break;
+        }
+        end += len;
+        count += 1;
+    }
+    (count, end)
+}
+
 impl<R: Read> Decoder<R> {
     /// Pulls the next header from the input.
     ///
@@ -487,51 +520,12 @@ impl<R: Read> Decoder<R> {
     /// With `alloc`, `bytes_body` and `text_body` also handle segmented strings.
     #[inline]
     pub fn pull(&mut self) -> Result<Header, Error> {
-        if let Some((header, end)) = self.pushback.take() {
-            self.mark = self.offset;
-            self.offset = end;
-            return Ok(header);
-        }
-
-        let start = self.offset;
-        self.mark = start;
-
-        let mut first = [0u8; 1];
-        self.read_exact(&mut first)?;
-        let first = first[0];
-        let arg = match first & 0b0001_1111 {
-            x @ 0..=23 => Some(u64::from(x)),
-            24 => {
-                let mut b = [0u8; 1];
-                self.read_exact(&mut b)?;
-                Some(u64::from(b[0]))
-            }
-            25 => {
-                let mut b = [0u8; 2];
-                self.read_exact(&mut b)?;
-                Some(u64::from(u16::from_be_bytes(b)))
-            }
-            26 => {
-                let mut b = [0u8; 4];
-                self.read_exact(&mut b)?;
-                Some(u64::from(u32::from_be_bytes(b)))
-            }
-            27 => {
-                let mut b = [0u8; 8];
-                self.read_exact(&mut b)?;
-                Some(u64::from_be_bytes(b))
-            }
-            31 => None,
-            _ => return Err(Error::Syntax(start)),
-        };
-
-        decode_header(first, arg, start)
+        self.pull_with_raw(&mut ([0; 9], 0))
     }
 
-    // Pulls a header and retains its exact wire bytes in `last` so a
-    // subsequent `push` + `RawValue` capture reproduces non-preferred widths.
-    #[cfg(feature = "alloc")]
-    #[inline]
+    // Keep the last header verbatim for a subsequent pushback and raw
+    // capture. The ordinary pull path discards it after decoding.
+    #[inline(always)]
     pub(crate) fn pull_with_raw(&mut self, last: &mut ([u8; 9], u8)) -> Result<Header, Error> {
         if let Some((header, end)) = self.pushback.take() {
             self.mark = self.offset;
@@ -541,44 +535,15 @@ impl<R: Read> Decoder<R> {
 
         let start = self.offset;
         self.mark = start;
-
-        let mut raw = [0u8; 9];
-        self.read_exact(&mut raw[..1])?;
-        let (arg, raw_len) = match raw[0] & 0b0001_1111 {
-            x @ 0..=23 => (Some(u64::from(x)), 1),
-            24 => {
-                self.read_exact(&mut raw[1..2])?;
-                (Some(u64::from(raw[1])), 2)
-            }
-            25 => {
-                self.read_exact(&mut raw[1..3])?;
-                (Some(u64::from(u16::from_be_bytes([raw[1], raw[2]]))), 3)
-            }
-            26 => {
-                self.read_exact(&mut raw[1..5])?;
-                (
-                    Some(u64::from(u32::from_be_bytes([
-                        raw[1], raw[2], raw[3], raw[4],
-                    ]))),
-                    5,
-                )
-            }
-            27 => {
-                self.read_exact(&mut raw[1..9])?;
-                (
-                    Some(u64::from_be_bytes([
-                        raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7], raw[8],
-                    ])),
-                    9,
-                )
-            }
-            31 => (None, 1),
-            _ => return Err(Error::Syntax(start)),
-        };
-
-        last.0 = raw;
-        last.1 = raw_len;
-        decode_header(raw[0], arg, start)
+        self.read_exact(&mut last.0[..1])?;
+        let first = last.0[0];
+        let (arg, len) = header_arg(first, start, |n| {
+            let bytes = &mut last.0[1..=n];
+            self.read_exact(bytes)?;
+            Ok(bytes)
+        })?;
+        last.1 = len as u8;
+        decode_header(first, arg, start)
     }
 
     #[cfg(feature = "alloc")]
@@ -715,6 +680,7 @@ impl Decoder<&[u8]> {
 
     // The `N` argument bytes that follow the prefix byte. Reading a constant
     // width keeps every arm a fixed-size load.
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     fn slice_arg<const N: usize>(&mut self) -> Result<[u8; N], Error> {
         match self.reader.get(1..=N) {
@@ -822,6 +788,15 @@ impl Decoder<&[u8]> {
 }
 
 impl<'de> Decoder<&'de [u8]> {
+    #[inline]
+    pub(crate) fn skip_scalars(&mut self, max: usize) -> usize {
+        debug_assert!(self.pushback.is_none());
+        let (count, len) = scalar_prefix(self.reader, max);
+        self.reader = &self.reader[len..];
+        self.offset += len;
+        count
+    }
+
     /// Pulls a header from a byte slice without going through `Read`.
     #[inline]
     pub(crate) fn pull_slice(&mut self) -> Result<Header, Error> {
@@ -838,25 +813,20 @@ impl<'de> Decoder<&'de [u8]> {
             return Err(crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof).into());
         };
 
-        let (arg, raw_len) = match first & 0b0001_1111 {
-            x @ 0..=23 => (Some(u64::from(x)), 1),
-            24 => (Some(u64::from(self.slice_arg::<1>()?[0])), 2),
-            25 => (
-                Some(u64::from(u16::from_be_bytes(self.slice_arg::<2>()?))),
-                3,
-            ),
-            26 => (
-                Some(u64::from(u32::from_be_bytes(self.slice_arg::<4>()?))),
-                5,
-            ),
-            27 => (Some(u64::from_be_bytes(self.slice_arg::<8>()?)), 9),
-            31 => (None, 1),
-            _ => return Err(Error::Syntax(start)),
-        };
-
-        self.reader = &self.reader[raw_len..];
-        self.offset += raw_len;
-
+        // Text field names dominate ordinary record maps. Their short
+        // headers need neither a width dispatch nor a separate argument.
+        if (0x60..=0x77).contains(&first) {
+            self.reader = &self.reader[1..];
+            self.offset += 1;
+            return Ok(Header::Text(Some(usize::from(first - 0x60))));
+        }
+        let (arg, len) = header_arg(first, start, |n| {
+            self.reader
+                .get(1..=n)
+                .ok_or_else(|| self.slice_eof_after_prefix())
+        })?;
+        self.reader = &self.reader[len..];
+        self.offset += len;
         decode_header(first, arg, start)
     }
 

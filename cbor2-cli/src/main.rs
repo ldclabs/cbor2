@@ -31,7 +31,7 @@ use std::io::{self, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::Path;
 use std::process;
 
-use cbor2::{RawValue, Value};
+use cbor2::Value;
 
 const USAGE: &str = "\
 Usage: cbor [COMMAND] [INPUT]
@@ -334,7 +334,7 @@ fn decode(input: Box<dyn Read>, json: bool) -> Result<(), Error> {
             output.borrow_mut().write_all(&text)?;
         }
     } else {
-        for item in cbor2::de::Deserializer::from_reader(input).into_iter::<RawValue>() {
+        for item in cbor2::de::Deserializer::from_reader(input).into_raw_iter() {
             let text = cbor2::to_cdn_pretty(item?.as_ref())?;
             writeln!(output.borrow_mut(), "{text}")?;
         }

@@ -9,7 +9,7 @@ use crate::simple::SimpleAccess;
 use crate::tag::TagAccess;
 
 #[inline]
-fn untag(mut value: &Value) -> &Value {
+pub(crate) fn untag(mut value: &Value) -> &Value {
     while let Value::Tag(.., inner) = value {
         value = inner;
     }
@@ -696,18 +696,7 @@ impl<'a, T, const KEYED: bool> ValueMapAccess<'a, T, KEYED> {
         let Value::Integer(x) = untag(key) else {
             return seed.deserialize(Deserializer(key, self.mode)).map(Some);
         };
-        let key = i128::from(*x);
-        match crate::ser::field_for_key_cursor(self.keys, &mut self.key_cursor, key) {
-            Some(field) => seed
-                .deserialize(de::value::StrDeserializer::new(field))
-                .map(Some),
-            None => {
-                let mut buf = [0u8; 32];
-                let placeholder = crate::ser::format_int_key(key, &mut buf);
-                seed.deserialize(de::value::StrDeserializer::new(placeholder))
-                    .map(Some)
-            }
-        }
+        crate::de::integer_field(seed, self.keys, &mut self.key_cursor, i128::from(*x))
     }
 }
 

@@ -3,11 +3,16 @@
 
 pub(crate) mod fields;
 
-use crate::raw::{RawSlice, RawValue};
+use crate::raw::RawSlice;
 use alloc::{string::String, vec::Vec};
 use serde::{de, ser, Deserialize, Serialize};
 
 type Keys = &'static [(&'static str, i128)];
+
+pub(crate) fn registered(keys: &[(&'static str, i128)], n: i128) -> Option<&'static str> {
+    keys.iter()
+        .find_map(|&(name, key)| (n == key).then_some(name))
+}
 
 #[doc(hidden)]
 pub fn serialize<T: ?Sized + Serialize, S: ser::Serializer>(
@@ -228,8 +233,8 @@ impl<'de, V: de::Visitor<'de>> de::Visitor<'de> for KeyVisitor<V> {
         self.visitor.expecting(f)
     }
     fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
-        match self.keys.iter().find(|(_, key)| *key == i128::from(value)) {
-            Some((name, _)) => self.visitor.visit_str(name),
+        match registered(self.keys, i128::from(value)) {
+            Some(name) => self.visitor.visit_str(name),
             None => self.visitor.visit_u64(value),
         }
     }
@@ -237,8 +242,8 @@ impl<'de, V: de::Visitor<'de>> de::Visitor<'de> for KeyVisitor<V> {
         self.visit_i128(i128::from(value))
     }
     fn visit_i128<E: de::Error>(self, value: i128) -> Result<Self::Value, E> {
-        match self.keys.iter().find(|(_, key)| *key == value) {
-            Some((name, _)) => self.visitor.visit_str(name),
+        match registered(self.keys, value) {
+            Some(name) => self.visitor.visit_str(name),
             None => match i64::try_from(value) {
                 Ok(value) => self.visitor.visit_i64(value),
                 Err(_) => self
@@ -269,15 +274,6 @@ impl<'de, V: de::Visitor<'de>> de::Visitor<'de> for KeyVisitor<V> {
         Err(de::Error::custom("expected a field key"))
     }
 }
-impl<'de, V: de::Visitor<'de>> de::DeserializeSeed<'de> for KeyVisitor<V> {
-    type Value = V::Value;
-    fn deserialize<D: de::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
 struct TaggedKey<V>(KeyVisitor<V>);
 impl<'de, V: de::Visitor<'de>> de::Visitor<'de> for TaggedKey<V> {
     type Value = V::Value;
@@ -289,31 +285,21 @@ impl<'de, V: de::Visitor<'de>> de::Visitor<'de> for TaggedKey<V> {
             .next_element::<u64>()?
             .ok_or_else(|| de::Error::custom("missing tag"))?;
         let key = access
-            .next_element::<RawValue>()?
+            .next_element::<crate::Value>()?
             .ok_or_else(|| de::Error::custom("missing key"))?;
 
         // Tags around registered integer keys remain transparent so serde
         // can recognize the declared field. Serde's private flatten buffer
         // cannot represent enum-shaped keys, so reject unknown tagged keys
         // instead of silently turning them into their untagged payload.
-        let value: crate::Value = crate::from_slice(key.as_bytes()).map_err(de::Error::custom)?;
-        if let Some(name) = tagged_field(&value, self.0.keys) {
+        if let Some(name) = crate::value::untag(&key)
+            .as_integer()
+            .and_then(|n| registered(self.0.keys, n.into()))
+        {
             return self.0.visitor.visit_str(name);
         }
         Err(de::Error::custom(alloc::format!(
             "tagged extension key {tag} cannot be represented by #[serde(flatten)]"
         )))
     }
-}
-
-fn tagged_field(mut key: &crate::Value, keys: Keys) -> Option<&'static str> {
-    while let crate::Value::Tag(_, inner) = key {
-        key = inner;
-    }
-    let crate::Value::Integer(integer) = key else {
-        return None;
-    };
-    let integer = i128::from(*integer);
-    keys.iter()
-        .find_map(|&(name, key)| (key == integer).then_some(name))
 }

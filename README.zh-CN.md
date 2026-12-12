@@ -426,6 +426,10 @@ assert_eq!(items, vec![cbor2::Value::from("first"), cbor2::Value::from(2)]);
 assert!(cbor2::validate(&stream[..]).is_err()); // 序列不是单个数据项
 ```
 
+如需逐项保留原始字节，可用 `Deserializer::from_slice(&stream).into_raw_iter()`
+或 `Deserializer::from_reader(reader).into_raw_iter()`。迭代器在一次扫描中完成校验并返回
+`RawValue`，读到输入末尾或首次报错后停止。
+
 ### 异步项 I/O
 
 Serde 本身是同步的，但异步传输通常需要数据项边界。`async_io` 模块将一个完整的 CBOR 数据项读取到缓冲区中，验证与 `validate` 相同的结构，然后允许您在自己拥有的字节上调用 `from_slice`。

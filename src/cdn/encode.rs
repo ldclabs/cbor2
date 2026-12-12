@@ -13,26 +13,11 @@ pub(super) fn encode_uint(
     let prefix = major << 5;
     match spec {
         Indicator::None | Indicator::Reserved | Indicator::Indefinite => {
-            if value <= 23 {
-                buf[0] = prefix | value as u8;
-                Ok(1)
-            } else if value <= u8::MAX as u64 {
-                buf[0] = prefix | 24;
-                buf[1] = value as u8;
-                Ok(2)
-            } else if value <= u16::MAX as u64 {
-                buf[0] = prefix | 25;
-                buf[1..3].copy_from_slice(&(value as u16).to_be_bytes());
-                Ok(3)
-            } else if value <= u32::MAX as u64 {
-                buf[0] = prefix | 26;
-                buf[1..5].copy_from_slice(&(value as u32).to_be_bytes());
-                Ok(5)
-            } else {
-                buf[0] = prefix | 27;
-                buf[1..9].copy_from_slice(&value.to_be_bytes());
-                Ok(9)
-            }
+            let mut slot = buf.as_mut_slice();
+            crate::core::Encoder::from(&mut slot)
+                .push_uint(major, value)
+                .expect("9 bytes fit any CBOR header");
+            Ok(9 - slot.len())
         }
         Indicator::Immediate => {
             if value > 23 {

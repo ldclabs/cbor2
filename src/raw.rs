@@ -93,6 +93,17 @@ impl ser::Serialize for RawSlice<'_> {
 pub struct RawValue(Vec<u8>);
 
 impl RawValue {
+    // Only sealed sources can supply validated bytes directly. The public
+    // serde visitor must always validate buffers from arbitrary formats.
+    pub(crate) fn capture(
+        source: &mut impl crate::de::Source,
+        depth: usize,
+    ) -> Result<Self, crate::de::Error> {
+        source
+            .capture(depth.min(crate::de::DEFAULT_RECURSION_LIMIT))
+            .map(Self)
+    }
+
     /// Wraps the encoding of exactly one well-formed CBOR item.
     ///
     /// The bytes are checked with [`validate_slice`](crate::validate_slice); anything

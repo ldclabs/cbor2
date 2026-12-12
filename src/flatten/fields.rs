@@ -93,7 +93,8 @@ fn count_entries(
         }
         crate::de::skip_slice_item(decoder)?;
         if let Some((keys, names)) = declared {
-            if let Some(name) = field_name(&group[key_start..decoder.offset()], keys, names)? {
+            if let Some(name) = field_name(&group[key_start..decoder.offset()], keys, names, None)?
+            {
                 return Err(crate::de::Error::semantic(
                     None,
                     alloc::format!("flattened key conflicts with declared field `{name}`"),
@@ -115,12 +116,15 @@ fn field_name(
     bytes: &[u8],
     keys: Keys,
     names: Names,
+    discriminator: Option<&'static str>,
 ) -> Result<Option<&'static str>, crate::de::Error> {
-    let registered = |n| {
-        keys.iter()
-            .find_map(|&(name, key)| (n == key).then_some(name))
+    let registered = |n| super::registered(keys, n);
+    let named = |bytes: &[u8]| {
+        discriminator
+            .into_iter()
+            .chain(names.iter().copied())
+            .find(|name| name.as_bytes() == bytes)
     };
-    let named = |bytes: &[u8]| names.iter().copied().find(|name| name.as_bytes() == bytes);
     // These are complete, validated items. Short labels need no second decoder.
     match bytes[0] {
         n @ 0..=23 => return Ok(registered(i128::from(n))),
@@ -200,6 +204,7 @@ pub fn deserializer<'de, D: de::Deserializer<'de>>(
             keys,
             extensions,
             declared: &[],
+            discriminator: None,
             deny_unknown,
         },
     }
@@ -209,6 +214,7 @@ struct Schema {
     keys: Keys,
     extensions: Names,
     declared: Names,
+    discriminator: Option<&'static str>,
     deny_unknown: bool,
 }
 struct Fields<T> {
@@ -219,12 +225,15 @@ impl<'de, D: de::Deserializer<'de>> de::Deserializer<'de> for Fields<D> {
     type Error = D::Error;
     fn deserialize_struct<V: Visitor<'de>>(
         mut self,
-        _: &'static str,
+        name: &'static str,
         fields: Names,
         visitor: V,
     ) -> Result<V::Value, D::Error> {
         // Serde includes every accepted field alias in this list.
         self.schema.declared = fields;
+        // The derive uses the private shadow's name for a serde tag. Older
+        // derives pass a Rust identifier, which cannot start with NUL.
+        self.schema.discriminator = name.strip_prefix('\0');
         self.inner.deserialize_map(Fields {
             inner: visitor,
             schema: self.schema,
@@ -253,6 +262,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Fields<V> {
             parent: Some(parent),
             groups: self.schema.extensions.iter(),
             schema: &self.schema,
+            seen_tag: false,
             entries: Vec::new(),
         };
         let value = self.inner.visit_map(&mut access)?;
@@ -272,6 +282,7 @@ struct Pair<'de> {
 struct FieldsAccess<'a, 'de, A> {
     parent: Option<A>,
     schema: &'a Schema,
+    seen_tag: bool,
     groups: core::slice::Iter<'static, &'static str>,
     entries: Vec<Pair<'de>>,
 }
@@ -283,8 +294,23 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for FieldsAccess<'_, 'de, A> {
     ) -> Result<Option<K::Value>, A::Error> {
         if let Some(parent) = &mut self.parent {
             while let Some(key) = parent.next_key::<Item<'de>>()? {
-                let name = field_name(&key.0, self.schema.keys, self.schema.declared)
-                    .map_err(de::Error::custom)?;
+                let name = field_name(
+                    &key.0,
+                    self.schema.keys,
+                    self.schema.declared,
+                    self.schema.discriminator,
+                )
+                .map_err(de::Error::custom)?;
+                if let Some(tag) = self.schema.discriminator {
+                    if name == Some(tag) {
+                        if self.seen_tag {
+                            return Err(de::Error::duplicate_field(tag));
+                        }
+                        self.seen_tag = true;
+                        parent.next_value::<de::IgnoredAny>()?;
+                        continue;
+                    }
+                }
                 if let Some(name) = name.filter(|name| !self.schema.extensions.contains(name)) {
                     return seed.deserialize(name.into_deserializer()).map(Some);
                 }
@@ -346,7 +372,7 @@ impl<'de> de::Deserializer<'de> for Extensions<'_, 'de> {
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
         for entry in self.0 {
-            if !entry.claimed && field_name(&entry.key.0, &[], names)?.is_some() {
+            if !entry.claimed && field_name(&entry.key.0, &[], names, None)?.is_some() {
                 let map = ExtensionMap {
                     iter: core::slice::from_mut(entry).iter_mut(),
                     fields: Some(names),
@@ -402,7 +428,7 @@ impl<'de> MapAccess<'de> for ExtensionMap<'_, 'de> {
                 continue;
             }
             if let Some(names) = self.fields {
-                if field_name(&entry.key.0, &[], names)?.is_none() {
+                if field_name(&entry.key.0, &[], names, None)?.is_none() {
                     continue;
                 }
                 entry.claimed = true;

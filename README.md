@@ -556,6 +556,11 @@ assert_eq!(items, vec![cbor2::Value::from("first"), cbor2::Value::from(2)]);
 assert!(cbor2::validate_slice(&stream).is_err()); // a sequence is not one item
 ```
 
+Use `Deserializer::from_slice(&stream).into_raw_iter()` or
+`Deserializer::from_reader(reader).into_raw_iter()` to capture each item's
+original bytes as a `RawValue` in a single validating pass. Both iterators
+stop at EOF or after the first error.
+
 ### Async item I/O
 
 Serde itself is synchronous, but async transports usually need item

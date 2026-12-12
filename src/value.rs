@@ -16,6 +16,7 @@ mod ser;
 
 pub(crate) use canonical::serialize_to_vec as canonical_to_vec;
 pub use canonical::KeyOrder;
+pub(crate) use de::untag;
 pub use integer::Integer;
 
 /// An error when serializing to or deserializing from a [`Value`].
