@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.3] - 2026-12-12
+
+No library code changes since 1.2.2.
+
+### Fixed
+
+* Publish `cbor2-cli` with the 1.2.2 changes. The 1.2.2 release reached
+  crates.io for `cbor2` and `cbor2-derive` only, so `cargo install cbor2-cli`
+  still installed 1.2.1.
+* Move the lockfile off the yanked serde 1.0.229 to serde 1.0.230 and refresh
+  other locked dependencies. This affects `cargo install --locked` and the
+  derive consumer fixtures, which resolve offline.
+
 ## [1.2.2] - 2026-12-12
 
 ### Fixed
