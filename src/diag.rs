@@ -372,9 +372,11 @@ impl<'a, S: Source, W: core::fmt::Write> Renderer<'a, S, W> {
             Header::Tag(t @ (tag::BIGPOS | tag::BIGNEG)) => {
                 let offset = self.source.offset();
                 match self.source.pull()? {
+                    // The byte string is a nested item even when rendered
+                    // together with its tag as a single decimal number.
+                    Header::Bytes(_) if depth == 1 => Err(Error::RecursionLimitExceeded),
                     Header::Bytes(len) => {
-                        let mut payload = Vec::new();
-                        self.source.bytes_body(len, &mut payload)?;
+                        let payload = self.source.scratch_bytes(len)?;
                         let _ = write_bignum(&mut self.out, t, &payload);
                         Ok(())
                     }

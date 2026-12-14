@@ -287,6 +287,8 @@ fn serializers_reject_incorrect_container_and_tag_lengths() {
         check(Bad("tag", 2, actual));
         check(Bad("tag", actual, 2));
     }
+    // A transcoder may forward a map length before reading any entries.
+    assert!(cbor2::to_vec(&Bad("map", usize::MAX, 0)).is_err());
 }
 
 #[test]
@@ -945,6 +947,25 @@ fn raw_value_depth_boundary_matches_validate_slice() {
 }
 
 #[test]
+fn raw_value_from_value_obeys_the_same_depth_limit_as_new() {
+    use cbor2::{de::DEFAULT_RECURSION_LIMIT, RawValue};
+    use serde::Deserialize as _;
+
+    let mut value = Value::Null;
+    for _ in 1..DEFAULT_RECURSION_LIMIT {
+        value = Value::Array(vec![value]);
+    }
+    let expected = RawValue::try_from(&value).unwrap();
+    assert_eq!(value.deserialized::<RawValue>().unwrap(), expected);
+    assert_eq!(RawValue::deserialize(&value).unwrap(), expected);
+
+    let too_deep = Value::Array(vec![value]);
+    assert!(RawValue::try_from(&too_deep).is_err());
+    assert!(too_deep.deserialized::<RawValue>().is_err());
+    assert!(RawValue::deserialize(&too_deep).is_err());
+}
+
+#[test]
 fn from_slice_borrows_bytes_through_deserialize_any() {
     #[derive(Debug, PartialEq, serde::Deserialize)]
     #[serde(untagged)]
@@ -1074,5 +1095,22 @@ fn write_cdn_item_streams_cbor_sequences_in_one_pass() {
         assert_eq!(from_slice_items, from_reader_items);
         assert_eq!(from_slice_items.len(), 2);
         assert_eq!(from_slice_items[0], "1");
+    }
+}
+
+#[test]
+fn write_cdn_item_counts_the_bignum_payload_toward_the_depth_limit() {
+    use cbor2::de::{Deserializer, Error};
+
+    for bytes in [&[0xc2, 0x41, 7][..], &[0xc3, 0x5f, 0x41, 7, 0xff]] {
+        let mut out = String::new();
+        let mut slice = Deserializer::from_slice_with_recursion_limit(bytes, 1);
+        let mut reader = Deserializer::with_recursion_limit(bytes, 1);
+        for result in [
+            slice.write_cdn_item(&mut out, false),
+            reader.write_cdn_item(&mut out, true),
+        ] {
+            assert!(matches!(result, Err(Error::RecursionLimitExceeded)));
+        }
     }
 }

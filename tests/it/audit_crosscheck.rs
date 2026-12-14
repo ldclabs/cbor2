@@ -258,6 +258,16 @@ fn crosscheck_decoders_and_encoders_on_generated_items() {
 
         let diagnostic = cbor2::to_cdn(&input[..]);
         assert_eq!(valid, diagnostic.is_ok(), "{input:x?}");
+        // The sequence renderer consumes one item. For an exact match
+        // with to_cdn, it must also have consumed the entire input.
+        let mut stream = cbor2::de::Deserializer::from_slice(&input);
+        let mut text = String::new();
+        let rendered = matches!(stream.write_cdn_item(&mut text, false), Ok(true))
+            && stream.offset() == input.len();
+        assert_eq!(rendered, valid, "{input:x?}");
+        if let Ok(expected) = &diagnostic {
+            assert_eq!(&text, expected, "{input:x?}");
+        }
         let value = cbor2::from_slice::<Value>(&input);
         let from_reader = cbor2::from_reader::<Value, _>(&input[..]);
         assert_eq!(value.is_ok(), from_reader.is_ok(), "{input:x?}");
@@ -273,8 +283,6 @@ fn crosscheck_decoders_and_encoders_on_generated_items() {
             let bytes = cbor2::cdn_to_vec(&text).unwrap();
             assert!(same(&value, &cbor2::from_slice(&bytes).unwrap()), "{text}");
         }
-        #[cfg(not(feature = "cdn-parse"))]
-        let _ = diagnostic;
 
         // The streaming and dynamic canonical encoders agree in both key
         // orders, and their output is a fixed point.

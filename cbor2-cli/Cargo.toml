@@ -21,7 +21,7 @@ bench = false
 
 [dependencies]
 num-bigint = "0.5"
-# The CLI relies on the runtime's single-pass `Deserializer::into_raw_iter`
+# The CLI relies on the runtime's single-pass `Deserializer::write_cdn_item`
 # and the dependency-free CDN input compiler.
 cbor2 = { path = "..", version = "1.3.0", features = ["cdn-parse"] }
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }

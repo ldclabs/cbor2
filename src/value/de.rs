@@ -533,12 +533,9 @@ impl<'v, 'de, M: RefMode<'v, 'de>> de::Deserializer<'de> for Deserializer<&'v Va
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        // A `RawValue` captures the `Value` re-encoded in preferred form.
-        if name == crate::raw::NAME {
-            let bytes = crate::to_vec(self.0).map_err(de::Error::custom)?;
-            return crate::raw::visit_validated(visitor, bytes);
-        }
-        if name == crate::flatten::RAW_ITEM {
+        // Preferred encoding does not enforce RawValue's nesting limit.
+        // Let its visitor validate the bytes, just like RawValue::try_from.
+        if matches!(name, crate::raw::NAME | crate::flatten::RAW_ITEM) {
             let bytes = crate::to_vec(self.0).map_err(de::Error::custom)?;
             return visitor.visit_byte_buf(bytes);
         }
@@ -922,6 +919,9 @@ impl Value {
     /// Integer map keys and struct tags use the same `#[derive(Cbor)]`
     /// marker protocol as byte-level decoding. To borrow `&str` or `&[u8]`
     /// directly from a `Value`, pass `&value` as a [`serde::Deserializer`].
+    /// The `Cbor` derive buffers flattened extension entries as owned CBOR
+    /// when reading from a `Value`. Use [`crate::from_slice`] to borrow
+    /// from those entries.
     ///
     /// ```rust
     /// use serde::Deserialize;

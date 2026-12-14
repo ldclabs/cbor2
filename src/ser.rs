@@ -909,10 +909,9 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
     #[inline]
     fn serialize_map(self, length: Option<usize>) -> Result<Self::SerializeMap, Error> {
         if let Some(length) = length {
-            let hint = length
-                .saturating_mul(8)
-                .min(length.saturating_mul(2).saturating_add(4096));
-            self.0.reserve(hint.saturating_add(9));
+            // A transcoder can forward a wire length before reading any
+            // entries. Bound this hint independently of the declared count.
+            self.0.reserve(length.saturating_mul(8).min(4096) + 9);
         }
         self.0.map(length)?;
         Ok(CollectionSerializer::new(self, length))

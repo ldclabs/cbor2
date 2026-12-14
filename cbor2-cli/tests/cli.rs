@@ -478,6 +478,16 @@ fn usage_errors_exit_with_status_2() {
 }
 
 #[test]
+fn decode_rejects_over_nested_bignums_without_writing_the_failed_item() {
+    let mut input = vec![1];
+    input.extend([0xc0; cbor2::de::DEFAULT_RECURSION_LIMIT - 1]);
+    input.extend([0xc2, 0x41, 7]);
+    let out = run(&["decode"], &input);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.stdout, b"1\n");
+}
+
+#[test]
 fn data_errors_exit_with_status_1() {
     // Truncated CBOR, a lone break, broken text input and empty validation
     // input.

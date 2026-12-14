@@ -36,11 +36,11 @@
 
 * Replace the `Decoder`-backed `SliceSource` with a lightweight, destructor-free
   byte cursor, removing pushback checks from `from_slice` and `validate_slice`.
-* Combine CBOR string header and payload reservation/writes via
-  `io::Write::write_prefixed`, implement `VecWriter::write_byte`, and reserve
-  output capacity in `serialize_map`.
-* Eliminate double `validate_slice` walks when deserializing `RawValue` from
-  `cbor2::de::Deserializer` and `Value`.
+* Implement `VecWriter::write_byte` and bound the initial capacity hint
+  for maps in `serialize_map`.
+* With `std`, avoid a second validation pass when capturing `RawValue` from
+  `cbor2::de::Deserializer`. Conversions from `Value` validate the re-encoded
+  bytes once to enforce the same nesting limit as `RawValue::new`.
 * Render `RawValue::Display` and slice-backed diagnostics directly without
   temporary `String` allocations or upfront 1 KiB stack buffer zeroing, and
   stream CLI diagnostic output (`cbor` / `cbor decode`) in a single pass.
@@ -49,8 +49,8 @@
 ### Removed
 
 * Remove legacy `cbor2::__private` flatten compatibility entry points and the
-  `cbor2-derive` `runtime-1-2-*` feature flags used only by older pre-1.2.2
-  derive/runtime combinations.
+  `cbor2-derive` `runtime-1-2-*` feature flags. Enable `derive` on `cbor2`
+  to select a matching macro version.
 
 ## [1.2.3] - 2026-12-12
 

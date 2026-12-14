@@ -74,6 +74,25 @@ fn padded_small_bignum_diagnostic_skips_decimal_vec() {
     let (_, counts) = measured(|| write!(&mut out, "{value}").unwrap());
     assert_eq!(out, "42");
     assert_eq!(counts, (0, 0));
+
+    let raw = cbor2::RawValue::try_from(&value).unwrap();
+    out.clear();
+    let (_, counts) = measured(|| write!(&mut out, "{raw}").unwrap());
+    assert_eq!(out, "42");
+    assert_eq!(counts, (0, 0));
+}
+
+#[test]
+fn reader_reuses_scratch_across_segmented_byte_strings() {
+    let input = [0x5f, 0x41, 1, 0x41, 2, 0xff].repeat(64);
+    let mut items = cbor2::de::Deserializer::from_reader(input.as_slice()).into_iter::<[u8; 2]>();
+    assert_eq!(items.next().unwrap().unwrap(), [1, 2]);
+    let (_, counts) = measured(|| {
+        for item in items {
+            assert_eq!(item.unwrap(), [1, 2]);
+        }
+    });
+    assert_eq!(counts, (0, 0));
 }
 
 #[test]

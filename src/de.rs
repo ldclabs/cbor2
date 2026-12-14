@@ -2,6 +2,7 @@
 
 #[cfg(feature = "alloc")]
 use alloc::{
+    borrow::Cow,
     string::{String, ToString},
     vec::Vec,
 };
@@ -230,8 +231,10 @@ pub trait Source: sealed::Sealed {
     #[doc(hidden)]
     fn text_body(&mut self, len: Option<usize>, out: &mut String)
         -> Result<(), crate::core::Error>;
+    // Temporary view for the duration of a visit. Readers reuse their
+    // scratch buffer. Slices only need a buffer to join separate chunks.
     #[doc(hidden)]
-    fn scratch_bytes(&mut self, len: usize) -> Result<&[u8], crate::core::Error>;
+    fn scratch_bytes(&mut self, len: Option<usize>) -> Result<Cow<'_, [u8]>, crate::core::Error>;
     #[doc(hidden)]
     #[inline]
     fn try_borrow_bytes(&mut self, _len: usize) -> Option<Result<&[u8], crate::io::Error>> {
@@ -428,10 +431,10 @@ impl<R: Read> Source for ReaderSource<R> {
     }
 
     #[inline]
-    fn scratch_bytes(&mut self, len: usize) -> Result<&[u8], crate::core::Error> {
+    fn scratch_bytes(&mut self, len: Option<usize>) -> Result<Cow<'_, [u8]>, crate::core::Error> {
         self.scratch.clear();
-        self.decoder.bytes_body(Some(len), &mut self.scratch)?;
-        Ok(&self.scratch)
+        self.decoder.bytes_body(len, &mut self.scratch)?;
+        Ok(Cow::Borrowed(&self.scratch))
     }
 
     #[inline]
@@ -710,8 +713,13 @@ impl Source for SliceSource<'_> {
     }
 
     #[inline]
-    fn scratch_bytes(&mut self, _len: usize) -> Result<&[u8], crate::core::Error> {
-        unreachable!("SliceSource borrows definite bodies")
+    fn scratch_bytes(&mut self, len: Option<usize>) -> Result<Cow<'_, [u8]>, crate::core::Error> {
+        if let Some(len) = len {
+            return Ok(Cow::Borrowed(self.take_slice(len)?));
+        }
+        let mut buffer = Vec::new();
+        self.bytes_body(None, &mut buffer)?;
+        Ok(Cow::Owned(buffer))
     }
 
     #[inline(always)]
@@ -1374,18 +1382,7 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
             Header::Array(len) => me.visit_array(len, visitor),
 
             // Be liberal: accept a byte string as a sequence of integers.
-            Header::Bytes(Some(len)) => {
-                if let Some(res) = me.source.borrow_body(len) {
-                    return visit_byte_seq(res?, visitor);
-                }
-                let scratch = me.source.scratch_bytes(len)?;
-                visit_byte_seq(scratch, visitor)
-            }
-            Header::Bytes(None) => {
-                let mut buffer = Vec::new();
-                me.source.bytes_body(None, &mut buffer)?;
-                visit_byte_seq(&buffer, visitor)
-            }
+            Header::Bytes(len) => visit_byte_seq(&me.source.scratch_bytes(len)?, visitor),
 
             header => Err(header.expected("array")),
         })
@@ -1671,8 +1668,8 @@ impl<'de, S: BorrowSource<'de>> Deserializer<S> {
             let s = core::str::from_utf8(res?).map_err(|_| Error::Syntax(offset))?;
             return visitor.visit_borrowed_str(s);
         }
-        let scratch = self.source.scratch_bytes(len)?;
-        match core::str::from_utf8(scratch) {
+        let scratch = self.source.scratch_bytes(Some(len))?;
+        match core::str::from_utf8(&scratch) {
             Ok(s) => visitor.visit_str(s),
             Err(..) => Err(Error::Syntax(offset)),
         }
@@ -1705,16 +1702,10 @@ impl<'de, S: BorrowSource<'de>> Deserializer<S> {
         len: Option<usize>,
         visitor: V,
     ) -> Result<V::Value, Error> {
-        let Some(len) = len else {
-            let mut buffer = Vec::new();
-            self.source.bytes_body(None, &mut buffer)?;
-            return visitor.visit_bytes(&buffer);
-        };
-        if let Some(res) = self.source.borrow_body(len) {
+        if let Some(res) = len.and_then(|n| self.source.borrow_body(n)) {
             return visitor.visit_borrowed_bytes(res?);
         }
-        let scratch = self.source.scratch_bytes(len)?;
-        visitor.visit_bytes(scratch)
+        visitor.visit_bytes(&self.source.scratch_bytes(len)?)
     }
 
     // Visits a byte string body as an owned buffer.
