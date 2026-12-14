@@ -177,17 +177,30 @@ fn pretty_indefinite_map_only_allocates_output() {
 
 #[test]
 fn large_arrays_of_one_byte_items_do_not_overreserve() {
-    // The per-element capacity hint is capped for long arrays, so the
-    // buffer stays within a few KiB of the encoding instead of four times.
+    // Upfront capacity hints are bounded independently of the declared count:
+    // long one-byte arrays grow with ordinary Vec doubling instead of reserving
+    // four times their encoded size, and forged wire lengths cannot trigger a
+    // giant upfront allocation.
     for len in [10_000usize, 100_000] {
         let bytes = cbor2::to_vec(&vec![true; len]).unwrap();
         assert!(bytes.len() > len);
         assert!(
-            bytes.capacity() <= bytes.len() + 4096 + 9,
+            bytes.capacity() <= bytes.len() * 2,
             "{len}: {}",
             bytes.capacity()
         );
     }
+
+    struct ForgedSeq;
+    impl serde::Serialize for ForgedSeq {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq as _;
+            serializer.serialize_seq(Some(usize::MAX))?.end()
+        }
+    }
+    let (res, (_, bytes)) = measured(|| cbor2::to_vec(&ForgedSeq));
+    assert!(res.is_err());
+    assert!(bytes < 8192, "allocated {bytes} bytes");
 }
 
 #[test]

@@ -895,6 +895,7 @@ pub(crate) fn write_value<W: core::fmt::Write>(
         }
 
         Value::Tag(t @ (tag::BIGPOS | tag::BIGNEG), inner) => match inner.as_ref() {
+            Value::Bytes(_) if depth == 1 => return Err(core::fmt::Error),
             Value::Bytes(payload) => write_bignum(out, *t, payload)?,
             inner => {
                 write_u64(out, *t)?;

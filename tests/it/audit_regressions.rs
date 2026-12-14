@@ -287,8 +287,20 @@ fn serializers_reject_incorrect_container_and_tag_lengths() {
         check(Bad("tag", 2, actual));
         check(Bad("tag", actual, 2));
     }
-    // A transcoder may forward a map length before reading any entries.
-    assert!(cbor2::to_vec(&Bad("map", usize::MAX, 0)).is_err());
+    // A transcoder may forward an unchecked container length before reading any
+    // entries; every encoder (including Value::serialized) must bound upfront
+    // preallocation and return a clean length-mismatch error instead of panicking.
+    for kind in [
+        "seq",
+        "tuple",
+        "tuple_struct",
+        "tuple_variant",
+        "map",
+        "struct",
+        "struct_variant",
+    ] {
+        check(Bad(kind, usize::MAX, 0));
+    }
 }
 
 #[test]
@@ -1100,10 +1112,11 @@ fn write_cdn_item_streams_cbor_sequences_in_one_pass() {
 
 #[test]
 fn write_cdn_item_counts_the_bignum_payload_toward_the_depth_limit() {
-    use cbor2::de::{Deserializer, Error};
+    use cbor2::de::{Deserializer, Error, DEFAULT_RECURSION_LIMIT};
+    use core::fmt::Write as _;
 
     for bytes in [&[0xc2, 0x41, 7][..], &[0xc3, 0x5f, 0x41, 7, 0xff]] {
-        let mut out = String::new();
+        let mut out = String::from("prefix:");
         let mut slice = Deserializer::from_slice_with_recursion_limit(bytes, 1);
         let mut reader = Deserializer::with_recursion_limit(bytes, 1);
         for result in [
@@ -1111,6 +1124,41 @@ fn write_cdn_item_counts_the_bignum_payload_toward_the_depth_limit() {
             reader.write_cdn_item(&mut out, true),
         ] {
             assert!(matches!(result, Err(Error::RecursionLimitExceeded)));
+            assert_eq!(out, "prefix:");
         }
+    }
+
+    // Mid-item failures after partial container output also roll `out` back.
+    let broken = [0x82, 0x01, 0x62, 0xff, 0xfe];
+    let mut out = String::from("kept");
+    assert!(Deserializer::from_slice(&broken)
+        .write_cdn_item(&mut out, false)
+        .is_err());
+    assert_eq!(out, "kept");
+    assert!(Deserializer::from_reader(&broken[..])
+        .write_cdn_item(&mut out, true)
+        .is_err());
+    assert_eq!(out, "kept");
+
+    // `Value::Display` and `Value::Debug` enforce the exact same 2-level depth
+    // cost on bignum tags as the wire diagnostic renderer.
+    for tag in [2u64, 3] {
+        let mut at_limit = Value::Tag(tag, Box::new(Value::Bytes(vec![7])));
+        for _ in 0..DEFAULT_RECURSION_LIMIT - 2 {
+            at_limit = Value::Array(vec![at_limit]);
+        }
+        let mut rendered = String::new();
+        assert!(write!(&mut rendered, "{at_limit}").is_ok());
+        assert_eq!(
+            rendered,
+            cbor2::to_cdn(&cbor2::to_vec(&at_limit).unwrap()[..]).unwrap()
+        );
+
+        let too_deep = Value::Array(vec![at_limit]);
+        rendered.clear();
+        assert!(write!(&mut rendered, "{too_deep}").is_err());
+        rendered.clear();
+        assert!(write!(&mut rendered, "{too_deep:?}").is_err());
+        assert!(cbor2::to_cdn(&cbor2::to_vec(&too_deep).unwrap()[..]).is_err());
     }
 }

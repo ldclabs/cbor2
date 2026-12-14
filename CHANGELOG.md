@@ -28,6 +28,9 @@
   preferred `f32` narrowing.
 * Enforce the 4096-byte primitive bignum padding limit in `Value` deserialization,
   matching the streaming and slice decoders.
+* Count bignum byte-string payloads toward the diagnostic nesting limit in both
+  wire and `Value` formatting, and cap upfront container preallocations in the
+  streaming and `Value` serializers against unchecked transcoder length hints.
 * Strip a struct `#[serde(tag = "...")]` discriminator during human-readable
   deserialization (such as `serde_json`) when combined with `#[serde(flatten)]`,
   matching CBOR decoding and rejecting duplicate discriminators.

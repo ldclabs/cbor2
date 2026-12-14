@@ -10,6 +10,10 @@ use crate::ser::{
     NewtypeVariantKind, StructShape, TagPairState,
 };
 
+// Cap upfront container preallocation in case a transcoder forwards an
+// unchecked wire length before reading any elements.
+const MAX_PREALLOC: usize = 1024;
+
 // Struct field keys follow the same COSE-style rule as the streaming
 // serializer: fields named in the container's key table become integer
 // keys.
@@ -123,9 +127,10 @@ enum StructFields {
 
 impl StructFields {
     fn new(shape: StructShape, length: usize) -> Self {
+        let cap = length.min(MAX_PREALLOC);
         match shape {
-            StructShape::Map => Self::Map(Vec::with_capacity(length)),
-            StructShape::Array => Self::Array(Vec::with_capacity(length)),
+            StructShape::Map => Self::Map(Vec::with_capacity(cap)),
+            StructShape::Array => Self::Array(Vec::with_capacity(cap)),
         }
     }
     fn push(
@@ -290,7 +295,8 @@ impl ser::Serializer for Serializer<()> {
 
     #[inline]
     fn serialize_seq(self, length: Option<usize>) -> Result<Self::SerializeSeq, Error> {
-        Ok(Serializer(Vec::with_capacity(length.unwrap_or(0)), length))
+        let cap = length.unwrap_or(0).min(MAX_PREALLOC);
+        Ok(Serializer(Vec::with_capacity(cap), length))
     }
 
     #[inline]
@@ -306,7 +312,7 @@ impl ser::Serializer for Serializer<()> {
     ) -> Result<Self::SerializeTupleStruct, Error> {
         Ok(Serializer(
             TaggedArray {
-                data: Vec::with_capacity(length),
+                data: Vec::with_capacity(length.min(MAX_PREALLOC)),
                 tag: crate::ser::parse_struct_marker(name).and_then(|marker| marker.tag),
             },
             Some(length),
@@ -326,7 +332,7 @@ impl ser::Serializer for Serializer<()> {
         }
         Ok(TupleVariant::Tuple(
             variant,
-            Serializer(Vec::with_capacity(length), Some(length)),
+            Serializer(Vec::with_capacity(length.min(MAX_PREALLOC)), Some(length)),
         ))
     }
 
@@ -334,7 +340,7 @@ impl ser::Serializer for Serializer<()> {
     fn serialize_map(self, length: Option<usize>) -> Result<Self::SerializeMap, Error> {
         Ok(Serializer(
             Map {
-                data: Vec::with_capacity(length.unwrap_or(0)),
+                data: Vec::with_capacity(length.unwrap_or(0).min(MAX_PREALLOC)),
                 temp: None,
             },
             length,

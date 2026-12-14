@@ -930,15 +930,21 @@ impl<S: Source> Deserializer<S> {
     /// Returns `Ok(false)` at a clean end of input before an item starts, or
     /// `Ok(true)` after appending one formatted item to `out` in a single pass.
     /// When `pretty` is `true`, arrays and maps are indented with two spaces
-    /// per level.
+    /// per level. If rendering fails, `out` is truncated back to its original
+    /// length.
     pub fn write_cdn_item(&mut self, out: &mut String, pretty: bool) -> Result<bool, Error> {
-        crate::diag::write_item(
+        let start = out.len();
+        let result = crate::diag::write_item(
             &mut self.source,
             out,
             self.recurse,
             pretty.then_some(0),
             None,
-        )
+        );
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
     }
 
     #[inline]

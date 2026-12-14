@@ -856,13 +856,10 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
 
     #[inline]
     fn serialize_seq(self, length: Option<usize>) -> Result<Self::SerializeSeq, Error> {
-        // Four bytes per element avoids regrowth for typical small arrays;
-        // past ~1365 elements the hint overshoots by at most 4 KiB, so a
-        // large array of one-byte items no longer reserves four times its
-        // encoded size.
         if let Some(length) = length {
-            let hint = length.saturating_mul(4).min(length.saturating_add(4096));
-            self.0.reserve(hint.saturating_add(9));
+            // A transcoder can forward an unchecked wire length before reading
+            // any elements. Bound the upfront hint independently of `length`.
+            self.0.reserve(length.saturating_mul(4).min(4096) + 9);
         }
         self.0.array(length)?;
         Ok(CollectionSerializer::new(self, length))
@@ -933,7 +930,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
             }
         }
 
-        self.0.reserve(length.saturating_mul(16).saturating_add(9));
+        self.0.reserve(length.saturating_mul(16).min(4096) + 9);
         match shape {
             StructShape::Map => self.0.map(Some(length))?,
             StructShape::Array => self.0.array(Some(length))?,
