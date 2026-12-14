@@ -29,8 +29,10 @@
 * Enforce the 4096-byte primitive bignum padding limit in `Value` deserialization,
   matching the streaming and slice decoders.
 * Count bignum byte-string payloads toward the diagnostic nesting limit in both
-  wire and `Value` formatting, and cap upfront container preallocations in the
-  streaming and `Value` serializers against unchecked transcoder length hints.
+  wire and `Value` formatting.
+* Cap upfront container preallocations in the streaming and `Value`
+  serializers, so unchecked transcoder length hints return a length-mismatch
+  error instead of panicking on capacity overflow.
 * Strip a struct `#[serde(tag = "...")]` discriminator during human-readable
   deserialization (such as `serde_json`) when combined with `#[serde(flatten)]`,
   matching CBOR decoding and rejecting duplicate discriminators.
@@ -39,8 +41,7 @@
 
 * Replace the `Decoder`-backed `SliceSource` with a lightweight, destructor-free
   byte cursor, removing pushback checks from `from_slice` and `validate_slice`.
-* Implement `VecWriter::write_byte` and bound the initial capacity hint
-  for maps in `serialize_map`.
+* Implement `VecWriter::write_byte`.
 * With `std`, avoid a second validation pass when capturing `RawValue` from
   `cbor2::de::Deserializer`. Conversions from `Value` validate the re-encoded
   bytes once to enforce the same nesting limit as `RawValue::new`.

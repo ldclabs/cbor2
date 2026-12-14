@@ -17,8 +17,9 @@ std::thread_local! {
     static RAW_HANDOFF: core::cell::Cell<Option<Vec<u8>>> = const { core::cell::Cell::new(None) };
 }
 
-// Hands an already-validated CBOR item from cbor2's own deserializers to
-// `RawValue`'s visitor without running a second `validate_slice` pass.
+// Hands an item already validated by the byte-level `de::Deserializer`
+// capture to `RawValue`'s visitor without running a second `validate_slice`
+// pass. `Value` re-encodes without that check, so it uses `visit_byte_buf`.
 // External deserializers cannot forge this slot because `RAW_HANDOFF` is
 // module-private and cleared across nested `RawValue::deserialize` entries.
 #[cfg(feature = "std")]
