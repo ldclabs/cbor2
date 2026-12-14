@@ -190,8 +190,8 @@ fn definite_containers_batch_only_bytes_of_the_current_item() {
         assert_eq!(reader.pos, item.len());
         assert!(reader.reads <= 3);
     }
-    let item =
-        cbor2::cdn_to_vec(r#"[1, 100000, "水", ilts<<"a","b">>, {_ 1: [2, 3]}, 4]"#).unwrap();
+    // [1, 100000, "水", ilts<<"a","b">>, {_ 1: [2, 3]}, 4]
+    let item = hex::decode("86011a000186a063e6b0b47f61616162ffbf01820203ff04").unwrap();
     for limit in 0..=item.len() {
         let mut reader = Cursor::new([item.as_slice(), &[0x01]].concat());
         let result = block_on(async_io::read_item_with_limit(&mut reader, limit));
@@ -232,14 +232,14 @@ fn read_value_deserializes_owned_values() {
 #[test]
 fn typed_array_boundaries_do_not_leak_across_items() {
     type Record = ((u8,), u8);
-    let bytes = cbor2::cdn_to_vec("[[_ 1], 2]").unwrap();
+    let bytes = hex::decode("829f01ff02").unwrap(); // [[_ 1], 2]
     let mut reader = Cursor::new(bytes);
     assert_eq!(
         block_on(async_io::read_value::<Record, _>(&mut reader)).unwrap(),
         ((1,), 2)
     );
 
-    let bad = cbor2::cdn_to_vec("[[1, 2], 3]").unwrap();
+    let bad = hex::decode("8282010203").unwrap(); // [[1, 2], 3]
     let mut sequence = bad.clone();
     sequence.extend(cbor2::to_vec(&42u8).unwrap());
     let mut reader = Cursor::new(sequence);

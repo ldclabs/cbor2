@@ -20,7 +20,7 @@ from `std` services down to constrained `no_std` targets.
 
 | Need                     | Built in                                                                                                                             |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Serde encode/decode      | `to_vec`, `to_writer`, borrowing `from_slice`, `from_reader` and direct support for derived serde types.                             |
+| Serde encode/decode      | `to_vec`, `to_vec_into`, `to_writer`, borrowing `from_slice`, `from_reader` and direct support for derived serde types.              |
 | Stable protocol bytes    | RFC 8949 preferred serialization plus deterministic/canonical encoders and selectable map key ordering.                              |
 | Protocol CBOR            | Simple values, semantic tags, bignums, integer map keys, field-order arrays and COSE-style tags with `#[derive(cbor2::Cbor)]`.       |
 | Dynamic or unknown data  | `Value`, the `cbor!` macro and `RawValue` for validated pass-through bytes.                                                          |
@@ -186,14 +186,15 @@ CBOR sequences and canonical encoding.
   Notation draft (CDN, `draft-ietf-cbor-edn-literals-29`). Segmented
   byte and text strings render as `ilbs<<...>>` and `ilts<<...>>` with
   their original chunk boundaries. The API names keep direction explicit:
-  `to_cdn*` renders CBOR bytes to CDN text, while `cdn_to_vec`,
-  `cdn_sequence_to_vec` and `from_cdn` parse CDN text to CBOR bytes or serde
-  values; the older `diagnostic*` names remain as compatibility aliases. CDN
-  input covers comments, base-encoded byte strings, embedded CBOR sequences,
-  encoding indicators, tags, simple values and CDN application extensions such
-  as `dt`/`DT`, `ip`/`IP`, `b1`/`t1`, `ilbs`/`ilts`, `bytes`, `same` and
-  `float`; enable `cdn` for `hash`, `cri` and `CRI` (requires `std`),
-  or `cdn-hash` for hash literals on `no_std + alloc` targets.
+  `to_cdn*` renders CBOR bytes to CDN text (included with `alloc`/`std`), while
+  with the opt-in `cdn-parse` feature `cdn_to_vec`, `cdn_sequence_to_vec` and
+  `from_cdn` parse CDN text to CBOR bytes or serde values; the older
+  `diagnostic*` names remain as compatibility aliases. CDN input covers
+  comments, base-encoded byte strings, embedded CBOR sequences, encoding
+  indicators, tags, simple values and CDN application extensions such as
+  `dt`/`DT`, `ip`/`IP`, `b1`/`t1`, `ilbs`/`ilts`, `bytes`, `same` and `float`;
+  enable `cdn` for `hash`, `cri` and `CRI` (requires `std`), or `cdn-hash` for
+  hash literals on `no_std + alloc` targets.
   `bytes<<"ä", h'2f'>>` produces `h'c3a42f'`, while
   `same<< float'47110815', 0x1.22102ap+15 >>` checks alternate spellings of
   the same item and emits the first one. `Value` implements `Display` with
@@ -218,16 +219,17 @@ CBOR sequences and canonical encoding.
 
 ## Crate features
 
-| Feature    | Default         | Effect                                                                                                                                               |
-| ---------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `std`      | yes             | Implements the `cbor2::io` traits for every `std::io::Read`/`Write`, adds `async_io`, and adds the `HashMap` conversions. Implies `alloc`.           |
-| `alloc`    | yes (via `std`) | Everything needing a heap: `Value`, `to_vec`/`from_slice`/`from_reader`, `RawValue`, `diagnostic`, the deterministic encoders and the `cbor!` macro. |
-| `cdn`      | no              | Enables `cdn-hash` and `cdn-cri`: `hash`, `cri` and `CRI`. Requires `std`.                                                                           |
-| `cdn-hash` | no              | Hash extension literals; works with `no_std + alloc`.                                                                                                |
-| `cdn-cri`  | no              | CRI extension literals; requires `std` through the IRI parser.                                                                                       |
-| `derive`   | no              | The `#[derive(cbor2::Cbor)]` macro.                                                                                                                  |
-| `futures`  | no              | Adds `async_io::futures` helpers for `futures_io::AsyncRead`/`AsyncWrite`. Implies `std`.                                                            |
-| `tokio`    | no              | Adds `async_io::tokio` helpers for `tokio::io::AsyncRead`/`AsyncWrite`. Implies `std`.                                                               |
+| Feature     | Default         | Effect                                                                                                                                                              |
+| ----------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `std`       | yes             | Implements the `cbor2::io` traits for every `std::io::Read`/`Write`, adds `async_io`, and adds the `HashMap` conversions. Implies `alloc`.                          |
+| `alloc`     | yes (via `std`) | Everything needing a heap: `Value`, `to_vec`/`to_vec_into`/`from_slice`/`from_reader`, `RawValue`, `to_cdn*`/`diagnostic*`, canonical encoders and `cbor!`.         |
+| `cdn-parse` | no              | Enables the CDN text compiler (`cdn_to_vec`, `cdn_sequence_to_vec`, `from_cdn` and the `cdn` module); works with `no_std + alloc`.                                  |
+| `cdn`       | no              | Enables `cdn-parse`, `cdn-hash` and `cdn-cri`: `hash`, `cri` and `CRI`. Requires `std`.                                                                             |
+| `cdn-hash`  | no              | Enables `cdn-parse` plus hash extension literals; works with `no_std + alloc`.                                                                                      |
+| `cdn-cri`   | no              | Enables `cdn-parse` plus CRI extension literals; requires `std` through the IRI parser.                                                                             |
+| `derive`    | no              | The `#[derive(cbor2::Cbor)]` macro.                                                                                                                                 |
+| `futures`   | no              | Adds `async_io::futures` helpers for `futures_io::AsyncRead`/`AsyncWrite`. Implies `std`.                                                                           |
+| `tokio`     | no              | Adds `async_io::tokio` helpers for `tokio::io::AsyncRead`/`AsyncWrite`. Implies `std`.                                                                              |
 
 With no features at all the crate is a `#![no_std]` core for constrained
 targets: streaming serialization with `to_writer`/`to_slice`/

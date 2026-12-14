@@ -19,10 +19,10 @@ exact-one-item [`validate`], allocation-free serialization helpers and
 
 # Quick start
 
-Use [`to_vec`]/[`to_writer`] to encode any [`serde::Serialize`] type and
-[`from_slice`]/[`from_reader`] to decode any [`serde::Deserialize`] type.
-`from_slice` can also borrow definite-length text and byte strings directly
-from the input buffer:
+Use [`to_vec`]/[`to_vec_into`]/[`to_writer`] to encode any [`serde::Serialize`]
+type and [`from_slice`]/[`from_reader`] to decode any [`serde::Deserialize`]
+type. `from_slice` can also borrow definite-length text and byte strings
+directly from the input buffer:
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -159,7 +159,9 @@ assert_eq!(simple, Simple::new(59).unwrap());
 ```
 
 `Value::serialized` and `Value::deserialized` convert between `Value` and
-any type implementing the serde traits.
+any type implementing the serde traits. `&Value` also implements
+[`serde::Deserializer`], allowing borrowed `&str` and `&[u8]` fields to borrow
+directly from an in-memory `Value`.
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -387,13 +389,16 @@ assert_eq!(cbor2::to_slice(&value, &mut buffer).unwrap(), &bytes[..]);
   `std::io::Read`/`std::io::Write`, adds `async_io` and adds the
   `HashMap` conversions. Implies `alloc`.
 * **`alloc`** — everything that needs a heap, without `std`: [`Value`],
-  [`to_vec`]/[`from_slice`]/[`from_reader`], [`RawValue`],
-  [`diagnostic`]/[`diagnostic_pretty`], the deterministic encoders and
-  the [`cbor!`] macro. Readers and writers
+  [`to_vec`]/[`to_vec_into`]/[`from_slice`]/[`from_reader`], [`RawValue`],
+  [`to_cdn`]/[`to_cdn_pretty`] (and `diagnostic*` aliases), the deterministic
+  encoders and the [`cbor!`] macro. Readers and writers
   are byte slices, `Vec<u8>`, or custom [`io`] trait implementations.
-* **`cdn`** — enables `cdn-hash` and `cdn-cri`. Requires `std`.
-* **`cdn-hash`** — enables hash literals with `no_std` + `alloc` support.
-* **`cdn-cri`** — enables `cri`/`CRI` literals; the IRI parser requires `std`.
+* **`cdn-parse`** — enables the Concise Diagnostic Notation text compiler
+  (`cdn_to_vec`, `cdn_sequence_to_vec`, `from_cdn` and the `cdn` module).
+  Works on `no_std` + `alloc` targets.
+* **`cdn`** — enables `cdn-parse`, `cdn-hash` and `cdn-cri`. Requires `std`.
+* **`cdn-hash`** — enables `cdn-parse` plus hash literals with `no_std` + `alloc` support.
+* **`cdn-cri`** — enables `cdn-parse` plus `cri`/`CRI` literals; the IRI parser requires `std`.
 * **neither** — a `#![no_std]` core for constrained targets: streaming
   serialization with [`to_writer`]/[`to_slice`]/[`serialized_size`],
   [`validate`]/[`validate_slice`], the [`tag`] wrappers and the [`core`]
@@ -409,9 +414,10 @@ assert_eq!(cbor2::to_slice(&value, &mut buffer).unwrap(), &bytes[..]);
 
 The API names keep the two directions separate:
 
-* [`to_cdn`] and [`to_cdn_pretty`] render CBOR bytes **to** CDN text.
-* [`cdn_to_vec`], [`cdn_sequence_to_vec`] and [`from_cdn`] parse CDN text
-  **to** CBOR bytes or serde values.
+* [`to_cdn`] and [`to_cdn_pretty`] render CBOR bytes **to** CDN text
+  (available whenever `alloc` is enabled).
+* With the `cdn-parse` feature, `cdn_to_vec`, `cdn_sequence_to_vec` and
+  `from_cdn` parse CDN text **to** CBOR bytes or serde values.
 * The historical `diagnostic*` names remain available as compatibility
   aliases for the corresponding `to_cdn*` functions.
 
@@ -420,10 +426,10 @@ formalized by the IETF Concise Diagnostic Notation draft
 (`draft-ietf-cbor-edn-literals-29`); [`to_cdn_pretty`] does the same with
 two-space indentation. Both work on the wire and preserve what a [`Value`]
 cannot represent: indefinite-length markers, `undefined`, and unassigned
-simple values. [`cdn_to_vec`] parses CDN text into CBOR bytes, including
-comments, byte-string literals, embedded CBOR sequences, encoding indicators,
-tags, simple values and the CDN application extensions implemented by this
-crate. Enable the `cdn` feature for `hash`, `cri`, and `CRI`. `Value`
+simple values. With `cdn-parse` enabled, `cdn_to_vec` parses CDN text into CBOR
+bytes, including comments, byte-string literals, embedded CBOR sequences,
+encoding indicators, tags, simple values and the CDN application extensions
+implemented by this crate. Enable the `cdn` feature for `hash`, `cri`, and `CRI`. `Value`
 implements
 [`Display`](::core::fmt::Display) with the same compact notation, and
 [`Debug`](::core::fmt::Debug) pretty-prints it with indentation.
@@ -453,9 +459,11 @@ assert_eq!(
 let value = cbor2::cbor!({ "k": [1, -2.5, null] }).unwrap();
 assert_eq!(value.to_string(), r#"{"k": [1, -2.5, null]}"#);
 
+# #[cfg(feature = "cdn-parse")] {
 let cdn = r#"{ /kty/ 1: 4, /k/ -1: h'6684523a' }"#;
 let bytes = cbor2::cdn_to_vec(cdn).unwrap();
 assert_eq!(cbor2::to_cdn(&bytes[..]).unwrap(), "{1: 4, -1: h'6684523a'}");
+# }
 ```
 
 # Low-level headers
@@ -583,7 +591,7 @@ extern crate alloc;
 
 #[cfg(all(feature = "alloc", feature = "std"))]
 pub mod async_io;
-#[cfg(feature = "alloc")]
+#[cfg(feature = "cdn-parse")]
 pub mod cdn;
 pub mod core;
 pub mod de;
@@ -600,10 +608,10 @@ pub mod tag;
 #[cfg(feature = "alloc")]
 pub mod value;
 
-#[cfg(feature = "alloc")]
+#[cfg(feature = "cdn-parse")]
 pub use crate::cdn::{
     cdn_sequence_to_vec, cdn_sequence_to_vec_with_limit, cdn_to_vec, cdn_to_vec_with_limit,
-    from_cdn, to_cdn, to_cdn_pretty, to_cdn_pretty_with_key_comments,
+    from_cdn,
 };
 #[cfg(feature = "alloc")]
 #[doc(inline)]
@@ -611,7 +619,10 @@ pub use crate::de::{from_reader, from_slice};
 #[doc(inline)]
 pub use crate::de::{validate, validate_slice};
 #[cfg(feature = "alloc")]
-pub use crate::diag::{diagnostic, diagnostic_pretty, diagnostic_pretty_with_key_comments};
+pub use crate::diag::{
+    diagnostic, diagnostic_pretty, diagnostic_pretty_with_key_comments, to_cdn, to_cdn_pretty,
+    to_cdn_pretty_with_key_comments,
+};
 #[cfg(feature = "alloc")]
 pub use crate::raw::RawValue;
 #[doc(inline)]
@@ -619,7 +630,8 @@ pub use crate::ser::{serialized_size, to_slice, to_writer};
 #[cfg(feature = "alloc")]
 #[doc(inline)]
 pub use crate::ser::{
-    to_canonical_vec, to_canonical_vec_with, to_canonical_writer, to_canonical_writer_with, to_vec,
+    to_canonical_vec, to_canonical_vec_into, to_canonical_vec_into_with, to_canonical_vec_with,
+    to_canonical_writer, to_canonical_writer_with, to_vec, to_vec_into,
 };
 pub use crate::simple::Simple;
 #[cfg(feature = "alloc")]
@@ -628,95 +640,15 @@ pub use crate::value::{KeyOrder, Value};
 #[doc(hidden)]
 pub use serde as __serde;
 
-// Internal items that the `cbor!` macro expansion needs to reach through
-// `$crate`. Not public API.
+// Internal items that macro expansions need to reach through `$crate`.
 #[cfg(feature = "alloc")]
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::flatten::fields::{
-        deserializer as flatten_deserializer,
-        deserializer_with_tag as flatten_deserializer_with_tag,
-        serialize as flatten_serialize_fields,
+    pub use crate::flatten::{
+        deserializer as flatten_deserializer, serialize as flatten_serialize_fields,
+        strip_tag_deserializer,
     };
-    pub use crate::flatten::{deserialize as flatten_deserialize, serialize as flatten_serialize};
-    use alloc::string::String;
-
-    use crate::value::{self, Integer, Value};
-
     pub use alloc::vec;
-
-    // Keep the legacy __cbor2_flatten_* entry points: code generated by
-    // cbor2-derive <= 1.1.4 still calls them. Current derives use the raw
-    // adapters re-exported above, but removing these would break consumers
-    // that upgrade the runtime while retaining an older derive dependency.
-
-    fn flatten_error(msg: &'static str) -> value::Error {
-        value::Error::Custom(String::from(msg))
-    }
-
-    fn unwrap_tags(mut value: Value) -> Value {
-        while let Value::Tag(.., inner) = value {
-            value = *inner;
-        }
-        value
-    }
-
-    pub fn __cbor2_flatten_serialize(
-        value: Value,
-        tag: Option<u64>,
-        keys: &[(&'static str, i128)],
-    ) -> Result<Value, value::Error> {
-        let Value::Map(mut entries) = unwrap_tags(value) else {
-            return Err(flatten_error(
-                "#[serde(flatten)] with #[derive(Cbor)] must serialize as a map",
-            ));
-        };
-
-        for (key, _) in &mut entries {
-            let mapped = value::untag(key).as_text().and_then(|name| {
-                keys.iter()
-                    .find(|(field, _)| *field == name)
-                    .and_then(|&(_, key)| Integer::try_from(key).ok())
-            });
-            if let Some(integer) = mapped {
-                *key = Value::Integer(integer);
-            }
-        }
-
-        let value = Value::Map(entries);
-        Ok(match tag {
-            Some(tag) => Value::Tag(tag, value.into()),
-            None => value,
-        })
-    }
-
-    pub fn __cbor2_flatten_deserialize(
-        value: Value,
-        keys: &[(&'static str, i128)],
-    ) -> Result<Value, value::Error> {
-        let Value::Map(mut entries) = unwrap_tags(value) else {
-            return Err(flatten_error(
-                "#[serde(flatten)] with #[derive(Cbor)] must deserialize from a map",
-            ));
-        };
-
-        for (key, _) in &mut entries {
-            let mapped = value::untag(key)
-                .as_integer()
-                .and_then(|n| crate::flatten::registered(keys, n.into()));
-            if let Some(field) = mapped {
-                *key = Value::Text(String::from(field));
-            }
-        }
-
-        Ok(Value::Map(entries))
-    }
-
-    pub fn __cbor2_flatten_deserialize_value<'de, T: serde::Deserialize<'de>>(
-        value: &Value,
-    ) -> Result<T, value::Error> {
-        value.__cbor2_deserialized_with_integer_identifiers()
-    }
 }
 /// Derives [`serde::Serialize`] and [`serde::Deserialize`] with CBOR
 /// protocol details: integer map keys, field-order arrays and a CBOR tag

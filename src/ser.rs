@@ -243,6 +243,103 @@ macro_rules! define_protocol_error {
 pub(crate) use define_protocol_error;
 pub(crate) use reject_serializer;
 
+pub(crate) enum NewtypeVariantKind {
+    Simple,
+    Untagged,
+    Normal,
+}
+
+#[inline]
+pub(crate) fn classify_newtype_variant(
+    name: &'static str,
+    variant: &'static str,
+) -> NewtypeVariantKind {
+    match (name, variant) {
+        (crate::simple::NAME, crate::simple::VALUE) => NewtypeVariantKind::Simple,
+        (crate::tag::NAME, crate::tag::UNTAGGED) => NewtypeVariantKind::Untagged,
+        _ => NewtypeVariantKind::Normal,
+    }
+}
+
+#[inline]
+pub(crate) fn extract_simple<U: ?Sized + ser::Serialize, E: ser::Error>(
+    value: &U,
+) -> Result<crate::Simple, E> {
+    value
+        .serialize(crate::simple::SimpleValueSerializer)
+        .map_err(|_| E::custom("expected CBOR simple value"))
+}
+
+#[inline]
+pub(crate) fn extract_tag_number<U: ?Sized + ser::Serialize, E: ser::Error>(
+    value: &U,
+) -> Result<u64, E> {
+    value
+        .serialize(crate::tag::TagNumberSerializer)
+        .map_err(|_| E::custom("expected tag"))
+}
+
+#[inline]
+pub(crate) fn check_tag_tuple_variant<E: ser::Error>(
+    name: &'static str,
+    variant: &'static str,
+    length: usize,
+) -> Result<bool, E> {
+    if (name, variant) == (crate::tag::NAME, crate::tag::TAGGED) {
+        if length != 2 {
+            return Err(E::custom("invalid tag input"));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) struct TagPairState<V> {
+    tag: Option<u64>,
+    value: Option<V>,
+}
+
+#[cfg(feature = "alloc")]
+impl<V> Default for TagPairState<V> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            tag: None,
+            value: None,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<V> TagPairState<V> {
+    #[inline]
+    pub(crate) fn step<U: ?Sized + ser::Serialize, E: ser::Error>(
+        &mut self,
+        item: &U,
+        encode: impl FnOnce(u64, &U) -> Result<V, E>,
+    ) -> Result<(), E> {
+        if self.tag.is_none() {
+            self.tag = Some(extract_tag_number(item)?);
+            return Ok(());
+        }
+        if self.value.is_some() {
+            return Err(E::custom("invalid tag input"));
+        }
+        let tag = self.tag.expect("tag recorded");
+        self.value = Some(encode(tag, item)?);
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn finish<E: ser::Error>(self) -> Result<(u64, V), E> {
+        match (self.tag, self.value) {
+            (Some(tag), Some(val)) => Ok((tag, val)),
+            _ => Err(E::custom("invalid tag input")),
+        }
+    }
+}
+
 /// The marker prefix that carries a struct's CBOR protocol details.
 ///
 /// CBOR protocols like COSE (RFC 9052) key their maps with integers and
@@ -441,6 +538,12 @@ fn decimal(value: i128, buffer: &mut [u8; 40]) -> &[u8] {
         buffer[39] = b'0' + value as u8;
         return &buffer[39..];
     }
+    if (10..=99).contains(&value) {
+        let v = value as u8;
+        buffer[38] = b'0' + v / 10;
+        buffer[39] = b'0' + v % 10;
+        return &buffer[38..];
+    }
     let mut start = buffer.len();
     let mut wide = value.unsigned_abs();
     // Only -2^64 exceeds u64 among CBOR integers; keep the digits in u64.
@@ -566,6 +669,11 @@ macro_rules! integers {
 }
 
 impl<W: Write> Serializer<W> {
+    #[inline]
+    fn into_inner(self) -> W {
+        self.0.into_inner()
+    }
+
     #[inline]
     fn push_wide(&mut self, negative: bool, n: u128) -> Result<(), Error> {
         if let Ok(n) = u64::try_from(n) {
@@ -732,18 +840,17 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
         variant: &'static str,
         value: &U,
     ) -> Result<(), Error> {
-        if name == crate::simple::NAME && variant == crate::simple::VALUE {
-            let simple = value
-                .serialize(crate::simple::SimpleValueSerializer)
-                .map_err(|_| Error::msg("expected CBOR simple value"))?;
-            return Ok(self.0.simple(simple.value())?);
+        match classify_newtype_variant(name, variant) {
+            NewtypeVariantKind::Simple => {
+                let simple = extract_simple::<_, Error>(value)?;
+                return Ok(self.0.simple(simple.value())?);
+            }
+            NewtypeVariantKind::Untagged => {}
+            NewtypeVariantKind::Normal => {
+                self.0.map(Some(1))?;
+                self.serialize_str(variant)?;
+            }
         }
-
-        if name != crate::tag::NAME || variant != crate::tag::UNTAGGED {
-            self.0.map(Some(1))?;
-            self.serialize_str(variant)?;
-        }
-
         value.serialize(self)
     }
 
@@ -786,10 +893,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
         variant: &'static str,
         length: usize,
     ) -> Result<Self::SerializeTupleVariant, Error> {
-        if name == crate::tag::NAME && variant == crate::tag::TAGGED {
-            if length != 2 {
-                return Err(Error::msg("invalid tag input"));
-            }
+        if check_tag_tuple_variant::<Error>(name, variant, length)? {
             return Ok(CollectionSerializer {
                 pending: Pending::Tag,
                 ..CollectionSerializer::new(self, Some(length))
@@ -804,6 +908,12 @@ impl<'a, W: Write> ser::Serializer for &'a mut Serializer<W> {
 
     #[inline]
     fn serialize_map(self, length: Option<usize>) -> Result<Self::SerializeMap, Error> {
+        if let Some(length) = length {
+            let hint = length
+                .saturating_mul(8)
+                .min(length.saturating_mul(2).saturating_add(4096));
+            self.0.reserve(hint.saturating_add(9));
+        }
         self.0.map(length)?;
         Ok(CollectionSerializer::new(self, length))
     }
@@ -1069,15 +1179,9 @@ impl<W: Write> ser::SerializeTupleVariant for CollectionSerializer<'_, W> {
             return value.serialize(&mut *self.encoder);
         }
 
-        // The first field of the tag pseudo-variant is the tag number
-        // itself; the second is serialized normally.
-        match value.serialize(crate::tag::TagNumberSerializer) {
-            Ok(x) => {
-                self.pending = Pending::None;
-                Ok(self.encoder.0.tag(x)?)
-            }
-            Err(..) => Err(Error::msg("expected tag")),
-        }
+        let tag = extract_tag_number::<_, Error>(value)?;
+        self.pending = Pending::None;
+        Ok(self.encoder.0.tag(tag)?)
     }
 
     #[inline]
@@ -1200,6 +1304,12 @@ impl Write for VecWriter<'_> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn write_byte(&mut self, byte: u8) -> Result<(), crate::io::Error> {
+        self.0.push(byte);
+        Ok(())
+    }
+
     #[inline]
     fn reserve(&mut self, additional: usize) {
         self.0.reserve(additional);
@@ -1245,31 +1355,28 @@ impl Write for SliceWriter<'_> {
     }
 }
 
-#[cfg(feature = "std")]
-impl Write for &mut SliceWriter<'_> {
-    #[inline]
-    fn write_all(&mut self, data: &[u8]) -> Result<(), crate::io::Error> {
-        (**self).write_all(data)
-    }
-
-    #[inline(always)]
-    fn write_byte(&mut self, byte: u8) -> Result<(), crate::io::Error> {
-        (**self).write_byte(byte)
-    }
-
-    #[inline]
-    fn flush(&mut self) -> Result<(), crate::io::Error> {
-        (**self).flush()
-    }
-}
-
 /// Serializes a value as CBOR into a new `Vec<u8>`.
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn to_vec<T: ?Sized + ser::Serialize>(value: &T) -> Result<Vec<u8>, Error> {
     let mut buffer = Vec::new();
-    to_writer(value, VecWriter(&mut buffer))?;
+    to_vec_into(value, &mut buffer)?;
     Ok(buffer)
+}
+
+/// Appends the CBOR encoding of `value` to an existing `Vec<u8>`.
+///
+/// Unlike passing `&mut Vec<u8>` to [`to_writer`] (which goes through the
+/// generic `std::io::Write` adapter when `std` is enabled), this writes
+/// directly into `buffer` and honors capacity reservation hints, making it
+/// the preferred entry point when reusing a scratch `Vec<u8>`.
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn to_vec_into<T: ?Sized + ser::Serialize>(
+    value: &T,
+    buffer: &mut Vec<u8>,
+) -> Result<(), Error> {
+    to_writer(value, VecWriter(buffer))
 }
 
 /// Serializes a value as CBOR into the front of `buffer`, returning the
@@ -1291,9 +1398,9 @@ pub fn to_slice<'a, T: ?Sized + ser::Serialize>(
     value: &T,
     buffer: &'a mut [u8],
 ) -> Result<&'a mut [u8], Error> {
-    let mut writer = SliceWriter { buffer, written: 0 };
-    to_writer(value, &mut writer)?;
-    let written = writer.written;
+    let mut ser = Serializer::from(SliceWriter { buffer, written: 0 });
+    value.serialize(&mut ser)?;
+    let SliceWriter { buffer, written } = ser.into_inner();
     Ok(&mut buffer[..written])
 }
 
@@ -1313,39 +1420,22 @@ pub fn to_slice<'a, T: ?Sized + ser::Serialize>(
 /// assert_eq!(size as usize, cbor2::to_slice(&value, &mut buffer).unwrap().len());
 /// ```
 pub fn serialized_size<T: ?Sized + ser::Serialize>(value: &T) -> Result<u64, Error> {
-    let mut counter = ByteCounter(0);
-    to_writer(value, &mut counter)?;
-    Ok(counter.0)
+    let mut ser = Serializer::from(ByteCounter(0));
+    value.serialize(&mut ser)?;
+    Ok(ser.into_inner().0)
 }
 
 // A sink that discards everything written to it, keeping only the count.
 struct ByteCounter(u64);
 
-// With std, the blanket implementation over std::io::Write provides the
-// crate's Write trait; without it, the trait is implemented directly.
-#[cfg(feature = "std")]
-impl std::io::Write for ByteCounter {
-    #[inline]
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0 += data.len() as u64;
-        Ok(data.len())
-    }
-
-    #[inline]
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[cfg(not(feature = "std"))]
 impl Write for ByteCounter {
-    #[inline]
+    #[inline(always)]
     fn write_all(&mut self, data: &[u8]) -> Result<(), crate::io::Error> {
         self.0 += data.len() as u64;
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_byte(&mut self, _byte: u8) -> Result<(), crate::io::Error> {
         self.0 += 1;
         Ok(())
@@ -1410,6 +1500,34 @@ pub fn to_canonical_vec_with<T: ?Sized + ser::Serialize>(
     order: KeyOrder,
 ) -> Result<Vec<u8>, Error> {
     crate::value::canonical_to_vec(value, order)
+}
+
+/// Appends the deterministic CBOR encoding of `value` to an existing
+/// `Vec<u8>`, satisfying RFC 8949 §4.2.1.
+///
+/// If encoding fails (for example, on duplicate map keys), `buffer` is
+/// restored to its original length.
+#[cfg(feature = "alloc")]
+#[inline]
+pub fn to_canonical_vec_into<T: ?Sized + ser::Serialize>(
+    value: &T,
+    buffer: &mut Vec<u8>,
+) -> Result<(), Error> {
+    to_canonical_vec_into_with(value, buffer, KeyOrder::Bytewise)
+}
+
+/// Appends the deterministic CBOR encoding of `value` to an existing
+/// `Vec<u8>`, sorting map keys in the given [`KeyOrder`].
+///
+/// If encoding fails (for example, on duplicate map keys), `buffer` is
+/// restored to its original length.
+#[cfg(feature = "alloc")]
+pub fn to_canonical_vec_into_with<T: ?Sized + ser::Serialize>(
+    value: &T,
+    buffer: &mut Vec<u8>,
+    order: KeyOrder,
+) -> Result<(), Error> {
+    crate::value::canonical_to_vec_into(value, buffer, order)
 }
 
 #[cfg(test)]

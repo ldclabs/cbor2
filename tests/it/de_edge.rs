@@ -672,13 +672,13 @@ fn reader_sequence_stops_after_a_failed_item() {
 #[test]
 fn padded_primitive_bignums_use_significant_bytes() {
     for (source, expected) in [
-        ("2(h'000000000000000007')", 7),
-        ("3((_ h'00000000', h'0000000007'))", -8),
+        ("c249000000000000000007", 7),
+        ("c35f4400000000450000000007ff", -8),
     ] {
-        let bytes = cbor2::cdn_to_vec(source).unwrap();
+        let bytes = hex::decode(source).unwrap();
         assert_eq!(cbor2::from_slice::<i64>(&bytes).unwrap(), expected);
         assert_eq!(cbor2::from_reader::<i64, _>(&bytes[..]).unwrap(), expected);
     }
-    let overflow = cbor2::cdn_to_vec("2(h'010000000000000000')").unwrap();
+    let overflow = hex::decode("c249010000000000000000").unwrap();
     assert!(cbor2::from_slice::<u64>(&overflow).is_err());
 }

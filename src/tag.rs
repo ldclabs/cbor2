@@ -68,55 +68,51 @@ impl<T: Serialize> Serialize for Internal<&T> {
     }
 }
 
+pub(crate) struct VariantSeed(
+    pub &'static [&'static str],
+    pub &'static str,
+    pub &'static str,
+);
+
+impl de::Visitor<'_> for VariantSeed {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.1)
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<usize, E> {
+        usize::try_from(value)
+            .ok()
+            .filter(|&i| i < self.0.len())
+            .ok_or_else(|| de::Error::invalid_value(de::Unexpected::Unsigned(value), &self.2))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<usize, E> {
+        self.0
+            .iter()
+            .position(|&name| name == value)
+            .ok_or_else(|| de::Error::unknown_variant(value, self.0))
+    }
+}
+
+impl<'de> de::DeserializeSeed<'de> for VariantSeed {
+    type Value = usize;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Internal<T> {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        enum Variant {
-            Untagged,
-            Tagged,
-        }
-
-        struct VariantVisitor;
-
-        impl de::Visitor<'_> for VariantVisitor {
-            type Value = Variant;
-
-            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "a tag variant identifier")
-            }
-
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Variant, E> {
-                match value {
-                    0 => Ok(Variant::Untagged),
-                    1 => Ok(Variant::Tagged),
-                    x => Err(de::Error::invalid_value(
-                        de::Unexpected::Unsigned(x),
-                        &"variant index 0 or 1",
-                    )),
-                }
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Variant, E> {
-                match value {
-                    UNTAGGED => Ok(Variant::Untagged),
-                    TAGGED => Ok(Variant::Tagged),
-                    x => Err(de::Error::unknown_variant(x, &[UNTAGGED, TAGGED])),
-                }
-            }
-        }
-
-        impl<'de> Deserialize<'de> for Variant {
-            fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                deserializer.deserialize_identifier(VariantVisitor)
-            }
-        }
-
         struct TaggedVisitor<T>(core::marker::PhantomData<T>);
 
         impl<'de, T: Deserialize<'de>> de::Visitor<'de> for TaggedVisitor<T> {
             type Value = (u64, T);
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "a tag number and a value")
+                f.write_str("a tag number and a value")
             }
 
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut acc: A) -> Result<Self::Value, A::Error> {
@@ -136,17 +132,20 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Internal<T> {
             type Value = Internal<T>;
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "a possibly tagged value")
+                f.write_str("a possibly tagged value")
             }
 
             fn visit_enum<A: de::EnumAccess<'de>>(self, acc: A) -> Result<Self::Value, A::Error> {
                 use de::VariantAccess;
 
-                match acc.variant()? {
-                    (Variant::Untagged, access) => {
-                        Ok(Internal::Untagged(access.newtype_variant()?))
-                    }
-                    (Variant::Tagged, access) => {
+                let (idx, access) = acc.variant_seed(VariantSeed(
+                    &[UNTAGGED, TAGGED],
+                    "a tag variant identifier",
+                    "variant index 0 or 1",
+                ))?;
+                match idx {
+                    0 => Ok(Internal::Untagged(access.newtype_variant()?)),
+                    _ => {
                         let (tag, val) =
                             access.tuple_variant(2, TaggedVisitor(core::marker::PhantomData))?;
                         Ok(Internal::Tagged(tag, val))
@@ -488,43 +487,39 @@ mod tests {
 
     #[test]
     fn tag_number_serializer_rejects_everything_else() {
-        assert!(TagNumberSerializer.serialize_bool(true).is_err());
-        assert!(TagNumberSerializer.serialize_i8(1).is_err());
-        assert!(TagNumberSerializer.serialize_i16(1).is_err());
-        assert!(TagNumberSerializer.serialize_i32(1).is_err());
-        assert!(TagNumberSerializer.serialize_i64(1).is_err());
-        assert!(TagNumberSerializer.serialize_i128(1).is_err());
-        assert!(TagNumberSerializer.serialize_u128(1).is_err());
-        assert!(TagNumberSerializer.serialize_f32(1.0).is_err());
-        assert!(TagNumberSerializer.serialize_f64(1.0).is_err());
-        assert!(TagNumberSerializer.serialize_char('a').is_err());
-        assert!(TagNumberSerializer.serialize_str("a").is_err());
-        assert!(TagNumberSerializer.collect_str(&1).is_err());
-        assert!(TagNumberSerializer.serialize_bytes(b"a").is_err());
-        assert!(TagNumberSerializer.serialize_none().is_err());
-        assert!(TagNumberSerializer.serialize_some(&1u8).is_err());
-        assert!(TagNumberSerializer.serialize_unit().is_err());
-        assert!(TagNumberSerializer.serialize_unit_struct("x").is_err());
-        assert!(TagNumberSerializer
-            .serialize_unit_variant("x", 0, "y")
-            .is_err());
-        assert!(TagNumberSerializer
-            .serialize_newtype_struct("x", &1u8)
-            .is_err());
-        assert!(TagNumberSerializer
-            .serialize_newtype_variant("x", 0, "y", &1u8)
-            .is_err());
-        assert!(TagNumberSerializer.serialize_seq(None).is_err());
-        assert!(TagNumberSerializer.serialize_tuple(0).is_err());
-        assert!(TagNumberSerializer.serialize_tuple_struct("x", 0).is_err());
-        assert!(TagNumberSerializer
-            .serialize_tuple_variant("x", 0, "y", 0)
-            .is_err());
-        assert!(TagNumberSerializer.serialize_map(None).is_err());
-        assert!(TagNumberSerializer.serialize_struct("x", 0).is_err());
-        assert!(TagNumberSerializer
-            .serialize_struct_variant("x", 0, "y", 0)
-            .is_err());
+        macro_rules! reject {
+            ($($call:expr),+ $(,)?) => { $(assert!($call.is_err());)+ };
+        }
+        let s = || TagNumberSerializer;
+        reject![
+            s().serialize_bool(true),
+            s().serialize_i8(1),
+            s().serialize_i16(1),
+            s().serialize_i32(1),
+            s().serialize_i64(1),
+            s().serialize_i128(1),
+            s().serialize_u128(1),
+            s().serialize_f32(1.0),
+            s().serialize_f64(1.0),
+            s().serialize_char('a'),
+            s().serialize_str("a"),
+            s().collect_str(&1),
+            s().serialize_bytes(b"a"),
+            s().serialize_none(),
+            s().serialize_some(&1u8),
+            s().serialize_unit(),
+            s().serialize_unit_struct("x"),
+            s().serialize_unit_variant("x", 0, "y"),
+            s().serialize_newtype_struct("x", &1u8),
+            s().serialize_newtype_variant("x", 0, "y", &1u8),
+            s().serialize_seq(None),
+            s().serialize_tuple(0),
+            s().serialize_tuple_struct("x", 0),
+            s().serialize_tuple_variant("x", 0, "y", 0),
+            s().serialize_map(None),
+            s().serialize_struct("x", 0),
+            s().serialize_struct_variant("x", 0, "y", 0),
+        ];
     }
 
     #[cfg(feature = "alloc")]

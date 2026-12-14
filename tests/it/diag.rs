@@ -12,6 +12,7 @@ fn diag(hex: &str) -> String {
 fn pretty_with_key_comments(hex: &str, keys: &[(&str, i128)]) -> String {
     let bytes = hex::decode(hex).unwrap();
     let text = cbor2::diagnostic_pretty_with_key_comments(&bytes[..], keys).unwrap();
+    #[cfg(feature = "cdn-parse")]
     assert_eq!(cbor2::cdn_to_vec(&text).unwrap(), bytes);
     text
 }
@@ -27,6 +28,7 @@ fn beyond_the_appendix() {
         ("7f60ff", r#"ilts<<"">>"#),
     ] {
         assert_eq!(diag(hex), expected);
+        #[cfg(feature = "cdn-parse")]
         assert_eq!(
             cbor2::cdn_to_vec(expected).unwrap(),
             hex::decode(hex).unwrap()
@@ -373,6 +375,7 @@ fn decimal_bignums_round_trip_word_boundaries_and_carry() {
                     decimal,
                     cbor2::to_cdn(cbor2::to_vec(&item).unwrap().as_slice()).unwrap()
                 );
+                #[cfg(feature = "cdn-parse")]
                 assert_eq!(
                     cbor2::cdn_to_vec(&decimal).unwrap(),
                     cbor2::to_canonical_vec(&item).unwrap()

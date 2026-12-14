@@ -32,11 +32,8 @@ pub(super) fn fields(
         })
         .collect();
     // A discriminator belongs to the container, including when the first
-    // field is itself flattened. Reserve its name against extension keys
-    // only when the runtime also strips the discriminator on decode.
-    let discriminator = cfg!(feature = "runtime-1-2-2")
-        .then(|| serde.tag.as_ref().map(|(name, _)| name.as_str()))
-        .flatten();
+    // field is itself flattened.
+    let discriminator = serde.tag.as_ref().map(|(name, _)| name.as_str());
     if let Some(name) = discriminator {
         declared_names.push(name.to_owned());
     }
@@ -123,24 +120,18 @@ fn deserialize_fields(
             }
         }
     }
-    let call = match discriminator {
-        Some(tag) => quote! {
-            ::#runtime::__private::flatten_deserializer_with_tag(
-                deserializer,
-                <Self as ::#runtime::Cbor>::KEYS,
-                &[#(#extension_names),*],
-                #deny_unknown,
-                ::core::option::Option::Some(#tag),
-            )
-        },
-        None => quote! {
-            ::#runtime::__private::flatten_deserializer(
-                deserializer,
-                <Self as ::#runtime::Cbor>::KEYS,
-                &[#(#extension_names),*],
-                #deny_unknown,
-            )
-        },
+    let discriminator = match discriminator {
+        Some(tag) => quote!(::core::option::Option::Some(#tag)),
+        None => quote!(::core::option::Option::None),
+    };
+    let call = quote! {
+        ::#runtime::__private::flatten_deserializer(
+            deserializer,
+            <Self as ::#runtime::Cbor>::KEYS,
+            &[#(#extension_names),*],
+            #deny_unknown,
+            #discriminator,
+        )
     };
     (
         quote!(#fields_shadow),
@@ -234,73 +225,4 @@ fn serialize_fields(
             )
         },
     )
-}
-
-// A pinned, older cbor2 runtime can still resolve a newer 1.x derive. It
-// enables only the original protocol and has no grouped-field entry points.
-pub(super) fn legacy(
-    input: &syn::DeriveInput,
-    runtime: &syn::Ident,
-    ser_generics: &syn::Generics,
-    de_generics: &syn::Generics,
-    de_lifetime: &syn::Lifetime,
-    shadow_ident: &syn::Ident,
-) -> Expansion {
-    let ident = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let (de_impl_generics, _, de_where_clause) = de_generics.split_for_impl();
-    let cbor_lifetime = fresh_lifetime(&input.generics, "__cbor");
-
-    let mut shadow_ref_generics = input.generics.clone();
-    shadow_ref_generics.params.insert(
-        0,
-        syn::GenericParam::Lifetime(syn::LifetimeParam::new(cbor_lifetime.clone())),
-    );
-    let (shadow_ref_impl_generics, _shadow_ref_ty_generics, shadow_ref_where_clause) =
-        shadow_ref_generics.split_for_impl();
-
-    let mut ser_ref_generics = ser_generics.clone();
-    ser_ref_generics.params.insert(
-        0,
-        syn::GenericParam::Lifetime(syn::LifetimeParam::new(cbor_lifetime.clone())),
-    );
-    let (ser_ref_impl_generics, ser_ref_ty_generics, ser_ref_where_clause) =
-        ser_ref_generics.split_for_impl();
-
-    let helpers = quote! {
-        struct __CborShadowRef #shadow_ref_impl_generics #shadow_ref_where_clause {
-            value: &#cbor_lifetime #ident #ty_generics,
-        }
-
-        impl #ser_ref_impl_generics ::#runtime::__serde::Serialize for __CborShadowRef #ser_ref_ty_generics #ser_ref_where_clause {
-            fn serialize<__S>(&self, serializer: __S) -> ::core::result::Result<__S::Ok, __S::Error>
-            where
-                __S: ::#runtime::__serde::Serializer,
-            {
-                #shadow_ident::serialize(self.value, serializer)
-            }
-        }
-
-        struct __CborShadowOwned #impl_generics (#ident #ty_generics) #where_clause;
-
-        impl #de_impl_generics ::#runtime::__serde::Deserialize<#de_lifetime> for __CborShadowOwned #ty_generics #de_where_clause {
-            fn deserialize<__D>(deserializer: __D) -> ::core::result::Result<Self, __D::Error>
-            where
-                __D: ::#runtime::__serde::Deserializer<#de_lifetime>,
-            {
-                #shadow_ident::deserialize(deserializer).map(Self)
-            }
-        }
-
-    };
-    Expansion {
-        helpers,
-        serialize: Some(
-            quote!(::#runtime::__private::flatten_serialize(&__CborShadowRef { value:self }, serializer, <Self as ::#runtime::Cbor>::TAG, <Self as ::#runtime::Cbor>::KEYS)),
-        ),
-        deserialize: Some(quote! {
-            let __value:__CborShadowOwned #ty_generics = ::#runtime::__private::flatten_deserialize(deserializer, <Self as ::#runtime::Cbor>::KEYS)?;
-            ::core::result::Result::Ok(__value.0)
-        }),
-    }
 }

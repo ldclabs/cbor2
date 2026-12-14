@@ -104,56 +104,23 @@ impl Serialize for Simple {
 
 impl<'de> Deserialize<'de> for Simple {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        enum Variant {
-            Value,
-        }
-
-        struct VariantVisitor;
-
-        impl de::Visitor<'_> for VariantVisitor {
-            type Value = Variant;
-
-            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "a CBOR simple value variant")
-            }
-
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Variant, E> {
-                match value {
-                    0 => Ok(Variant::Value),
-                    x => Err(de::Error::invalid_value(
-                        de::Unexpected::Unsigned(x),
-                        &"variant index 0",
-                    )),
-                }
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Variant, E> {
-                match value {
-                    VALUE => Ok(Variant::Value),
-                    x => Err(de::Error::unknown_variant(x, &[VALUE])),
-                }
-            }
-        }
-
-        impl<'de> Deserialize<'de> for Variant {
-            fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                deserializer.deserialize_identifier(VariantVisitor)
-            }
-        }
-
         struct InternalVisitor;
 
         impl<'de> de::Visitor<'de> for InternalVisitor {
             type Value = Simple;
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "a CBOR simple value")
+                f.write_str("a CBOR simple value")
             }
 
             fn visit_enum<A: de::EnumAccess<'de>>(self, acc: A) -> Result<Self::Value, A::Error> {
                 use de::VariantAccess as _;
 
-                let (Variant::Value, access) = acc.variant()?;
+                let (_, access) = acc.variant_seed(crate::tag::VariantSeed(
+                    &[VALUE],
+                    "a CBOR simple value variant",
+                    "variant index 0",
+                ))?;
                 let value = access.newtype_variant::<u8>()?;
                 Simple::new(value).ok_or_else(|| {
                     de::Error::invalid_value(

@@ -423,34 +423,33 @@ fn generate(
     let ordinary_ser = quote!(#shadow_ident::serialize(self, serializer));
     let ordinary_de = quote!(#shadow_ident::deserialize(deserializer));
     let (helpers, serialize, deserialize) = if flatten {
-        let expansion = if cfg!(feature = "runtime-1-2-0") {
-            flatten::fields(
-                &shadow,
-                &groups[0].fields,
-                serde,
-                &runtime,
-                &type_name,
-                entries,
-            )
-        } else {
-            flatten::legacy(
-                input,
-                &runtime,
-                &ser_generics,
-                &de_generics,
-                &de_lifetime,
-                &shadow_ident,
-            )
-        };
+        let expansion = flatten::fields(
+            &shadow,
+            &groups[0].fields,
+            serde,
+            &runtime,
+            &type_name,
+            entries,
+        );
         let serialize = match expansion.serialize {
             Some(binary_ser) => {
                 quote!(if serializer.is_human_readable() {#ordinary_ser} else {#binary_ser})
             }
             None => ordinary_ser,
         };
+        let human_de = match &serde.tag {
+            Some((tag, _))
+                if serde.transparent.is_none()
+                    && serde.from.is_none()
+                    && serde.try_from.is_none() =>
+            {
+                quote!(#shadow_ident::deserialize(::#runtime::__private::strip_tag_deserializer(deserializer, #tag)))
+            }
+            _ => ordinary_de.clone(),
+        };
         let deserialize = match expansion.deserialize {
             Some(binary_de) => {
-                quote!(if deserializer.is_human_readable() {#ordinary_de} else {#binary_de})
+                quote!(if deserializer.is_human_readable() {#human_de} else {#binary_de})
             }
             None => ordinary_de,
         };

@@ -7,14 +7,16 @@ CBOR examples.
 ## Cargo Setup
 
 The default build (`cbor2 = "1"`) is `std` and already covers `to_vec`,
-`to_writer`, `from_slice`, `from_reader`, `validate`, `validate_slice`,
-`Value`, `Simple`, `RawValue`, `cbor!`, the canonical encoders, diagnostics
-and the runtime-neutral `async_io` helpers. Add a feature only for the rows that
+`to_vec_into`, `to_writer`, `from_slice`, `from_reader`, `validate`,
+`validate_slice`, `Value`, `Simple`, `RawValue`, `cbor!`, the canonical
+encoders, CDN/diagnostic output (`to_cdn*` / `diagnostic*`) and the
+runtime-neutral `async_io` helpers. Add a feature only for the rows that
 need one:
 
 | Need | Manifest line |
 | --- | --- |
 | `#[derive(cbor2::Cbor)]` | `cbor2 = { version = "1", features = ["derive"] }` |
+| Parse CDN text (`cdn_to_vec`, `from_cdn`) | `cbor2 = { version = "1", features = ["cdn-parse"] }` |
 | CDN hash literals with `no_std` + heap | `cbor2 = { version = "1", default-features = false, features = ["cdn-hash"] }` |
 | All CDN extensions (requires `std`) | `cbor2 = { version = "1", features = ["cdn"] }` |
 | tokio async adapters | `cbor2 = { version = "1", features = ["tokio"] }` |
@@ -31,9 +33,10 @@ feature is the most common compile failure — set the manifest first.
 
 | Task | Use | Do not use |
 | --- | --- | --- |
-| Encode a serde value to memory | `cbor2::to_vec` | Manual `Value` construction unless the shape is dynamic |
-| Encode a serde value to a writer | `cbor2::to_writer` | Building a `Vec` first when streaming is enough |
+| Encode a serde value to memory | `cbor2::to_vec` (`to_vec_into` to reuse a `Vec<u8>`) | Manual `Value` construction unless the shape is dynamic |
+| Encode a serde value to a writer | `cbor2::to_writer` | `to_writer(&v, &mut vec)` when `to_vec_into` can reserve directly |
 | Decode from an in-memory buffer | `cbor2::from_slice` | `from_reader` if borrowed fields are expected |
+| Borrow `&str`/`&[u8]` from a `Value` | `T::deserialize(&value)` | `value.deserialized()` when zero-copy borrowing is required |
 | Decode from `Read` | `cbor2::from_reader` | Borrowed output types |
 | Require exactly one item in a buffer | `cbor2::validate_slice` before/after decode (`validate` for readers) | Assuming `from_slice` rejects trailing bytes |
 | Decode a CBOR sequence | `cbor2::de::Deserializer::from_slice(bytes).into_iter()` (`from_reader` for streams) | Repeated `from_slice` on the same buffer |
@@ -41,7 +44,7 @@ feature is the most common compile failure — set the manifest first.
 | Preserve exact encoded bytes | `cbor2::RawValue` | Decode/re-encode through typed structs |
 | Dynamic or unknown shape | `cbor2::Value` or `cbor2::cbor!` | Untyped maps of JSON strings |
 | Preserve CBOR simple values | `cbor2::Simple` or `Value::Simple` | Collapsing registered simple values into ad hoc integers |
-| Deterministic bytes for signatures | `to_canonical_vec` / `to_canonical_writer` | Plain `to_vec` on maps with unspecified order |
+| Deterministic bytes for signatures | `to_canonical_vec` / `to_canonical_vec_into` / `to_canonical_writer` | Plain `to_vec` on maps with unspecified order |
 | COSE integer keys, arrays, or tags | `#[derive(cbor2::Cbor)]` (feature `derive`) | `serde(rename = "1")` for integer keys |
 | Async read/write of a typed value | `cbor2::async_io::{read_value, write_value}` | Treating serde itself as async |
 | Async read from an untrusted stream | `cbor2::async_io::read_value_with_limit` / `read_item_with_limit` | Unbounded helpers without an outer message limit |
@@ -199,6 +202,7 @@ of:
 cargo fmt --all --check
 cargo test --workspace --all-targets --all-features
 cargo test -p cbor2 --features derive
+cargo test -p cbor2 --features cdn-parse
 cargo test -p cbor2 --no-default-features
 cargo test -p cbor2 --no-default-features --features alloc
 cargo clippy --workspace --all-targets --all-features -- -D warnings

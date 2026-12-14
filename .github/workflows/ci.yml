@@ -42,6 +42,8 @@ jobs:
             command: cargo test -p cbor2 --all-targets
           - name: derive
             command: cargo test -p cbor2 --all-targets --features derive
+          - name: cdn-parse
+            command: cargo test -p cbor2 --all-targets --features cdn-parse
           - name: cdn-hash
             command: cargo test -p cbor2 --all-targets --features cdn-hash
           - name: cdn-cri
@@ -74,6 +76,8 @@ jobs:
             feature_args: "--features alloc"
           - name: alloc,derive
             feature_args: "--features alloc,derive"
+          - name: cdn-parse
+            feature_args: "--features cdn-parse"
           - name: cdn-hash,derive
             feature_args: "--features cdn-hash,derive"
     steps:

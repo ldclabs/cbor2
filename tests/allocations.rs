@@ -187,6 +187,7 @@ fn dynamic_containers_bound_capacity_without_a_threshold_cliff() {
     }
 }
 
+#[cfg(feature = "cdn-parse")]
 #[test]
 fn ordinary_cdn_integers_allocate_only_container_buffers() {
     for literal in ["42", "-7"] {

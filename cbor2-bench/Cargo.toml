@@ -34,8 +34,8 @@ name = "sizes"
 bench = false
 
 [dependencies]
-# The crate under test, with derive so the COSE-style fixtures compile.
-cbor2 = { path = "..", features = ["derive"] }
+# The crate under test, with derive and CDN parsing so all fixtures compile.
+cbor2 = { path = "..", features = ["derive", "cdn-parse"] }
 
 # Comparison crates, pinned to the versions requested for the comparison.
 ciborium = "=0.2.2"

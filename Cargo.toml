@@ -3,7 +3,7 @@ resolver = "2"
 members = [".", "cbor2-derive", "cbor2-cli"]
 
 [workspace.package]
-version = "1.2.3"
+version = "1.3.0"
 authors = ["0xZensh <txr1883@gmail.com>"]
 homepage = "https://github.com/ldclabs/cbor2"
 repository = "https://github.com/ldclabs/cbor2"
@@ -36,13 +36,16 @@ std = ["alloc", "serde/std"]
 # RawValue, diagnostic notation and the Vec-producing encode functions.
 # Without it the crate is serialization, well-formedness checks and the core codec only.
 alloc = ["serde/alloc"]
-# Enables CDN input extensions that need external crates: cryptographic hash
-# literals and CRI literals.
-cdn = ["cdn-hash", "cdn-cri"]
+# Enables the Concise Diagnostic Notation (CDN) input compiler (`cdn_to_vec`,
+# `cdn_sequence_to_vec`, `from_cdn`) without external extension crates.
+# Works on `no_std` + `alloc`.
+cdn-parse = ["alloc"]
+# Enables the CDN input compiler and all extensions (`hash`, `cri`, `CRI`).
+cdn = ["cdn-parse", "cdn-hash", "cdn-cri"]
 # Hash extensions also work on no_std + alloc targets.
-cdn-hash = ["alloc", "dep:sha2", "dep:shake"]
+cdn-hash = ["cdn-parse", "dep:sha2", "dep:shake"]
 # iref requires std, independently of its own default feature settings.
-cdn-cri = ["std", "dep:iref"]
+cdn-cri = ["cdn-parse", "std", "dep:iref"]
 # Enables #[derive(cbor2::Cbor)] for integer map keys and CBOR tags.
 derive = ["dep:cbor2-derive", "serde/derive"]
 # Adapts async_io helpers to futures_io::AsyncRead/AsyncWrite.
@@ -53,9 +56,7 @@ tokio = ["std", "dep:tokio"]
 [dependencies]
 # Derived code calls hidden runtime entry points (`cbor2::__private`); raise
 # this requirement when the derive starts relying on newer ones.
-cbor2-derive = { path = "cbor2-derive", version = "1.2.2", optional = true, features = [
-  "runtime-1-2-2",
-] }
+cbor2-derive = { path = "cbor2-derive", version = "1.3.0", optional = true }
 futures-io = { version = "0.3", optional = true }
 iref = { version = "5.0", default-features = false, optional = true }
 serde = { version = "1", default-features = false }

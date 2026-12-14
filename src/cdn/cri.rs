@@ -1,9 +1,9 @@
-use alloc::{string::String, vec::Vec};
+use alloc::{borrow::Cow, string::String, vec::Vec};
 
 use crate::de::Error;
 
 use super::encode::{
-    write_array_len, write_definite_bytes, write_definite_text, write_int, write_tag,
+    encode_uint, write_array_len, write_definite_bytes, write_definite_text, write_int, write_tag,
 };
 use super::ip::{parse_ipv4, parse_ipv6};
 use super::types::{Atom, Indicator, CRI_TAG};
@@ -11,96 +11,110 @@ use super::types::{Atom, Indicator, CRI_TAG};
 pub(super) fn cri_atom(content: &str, tagged: bool, offset: usize) -> Result<Atom, Error> {
     let iri = iref::IriRef::new(content)
         .map_err(|_| Error::semantic(offset, "cri requires a valid IRI reference"))?;
-    let mut raw = cri_reference_bytes(iri, offset)?;
+    let mut out = Vec::with_capacity(content.len() + 16);
     if tagged {
-        let mut out = Vec::new();
         write_tag(&mut out, CRI_TAG)?;
-        out.append(&mut raw);
-        Ok(Atom::Raw(out))
-    } else {
-        Ok(Atom::Raw(raw))
     }
+    write_cri_reference(&mut out, iri, offset)?;
+    Ok(Atom::Raw(out))
 }
 
-fn cri_reference_bytes(iri: &iref::IriRef, offset: usize) -> Result<Vec<u8>, Error> {
-    let mut sections = Vec::new();
+fn write_cri_reference(out: &mut Vec<u8>, iri: &iref::IriRef, offset: usize) -> Result<(), Error> {
+    let array_pos = out.len();
+    out.push(0x80);
+    let mut ends = [0usize; 6];
+    let mut n = 0usize;
 
     let original_path = iri.path().as_str();
     let mut path = original_path;
     let relative = iri.scheme().is_none() && iri.authority().is_none();
     match iri.scheme() {
         Some(scheme) => {
-            sections.push(cri_scheme_bytes(scheme.as_str())?);
-            sections.push(match iri.authority() {
-                Some(authority) => cri_authority_bytes(authority, offset)?,
-                None => cri_no_authority_bytes(iri.path().as_str()),
-            });
+            write_cri_scheme(out, scheme.as_str())?;
+            ends[n] = out.len();
+            n += 1;
+            match iri.authority() {
+                Some(authority) => write_cri_authority(out, authority, offset)?,
+                None => out.push(
+                    if original_path.is_empty() || original_path.starts_with('/') {
+                        0xf6
+                    } else {
+                        0xf5
+                    },
+                ),
+            }
+            ends[n] = out.len();
+            n += 1;
         }
         None => {
             if let Some(authority) = iri.authority() {
-                sections.push(write_simple_value(22));
-                sections.push(cri_authority_bytes(authority, offset)?);
+                out.push(0xf6);
+                ends[n] = out.len();
+                n += 1;
+                write_cri_authority(out, authority, offset)?;
+                ends[n] = out.len();
+                n += 1;
             } else {
-                let (discard, tail) = cri_discard(path, offset)?;
-                sections.push(discard);
-                path = tail;
+                path = write_cri_discard(out, path, offset)?;
+                ends[n] = out.len();
+                n += 1;
             }
         }
     }
 
-    sections.push(if original_path.is_empty() {
-        if relative {
-            write_simple_value(22)
-        } else {
-            write_empty_array()?
-        }
+    if original_path.is_empty() {
+        out.push(if relative { 0xf6 } else { 0x80 });
     } else {
         // Keep the empty segment in a path like "/" or "../".
-        let path = original_path.strip_prefix('/').unwrap_or(path);
-        cri_path_bytes(path, offset)?
-    });
-    sections.push(match iri.query() {
-        Some(query) => cri_query_bytes(query.as_str(), offset)?,
-        None if relative => write_simple_value(22),
-        None => write_empty_array()?,
-    });
-    sections.push(match iri.fragment() {
-        Some(fragment) => cri_text_bytes(&percent_decode_component(
-            fragment.as_str(),
-            PercentContext::Fragment,
-            offset,
-        )?)?,
-        None => write_simple_value(22),
-    });
-
-    trim_cri_defaults(&mut sections);
-    if relative && sections.len() == 1 && sections[0] == [0] {
-        sections.clear(); // The empty URI reference has the interchange form [].
+        let p = original_path.strip_prefix('/').unwrap_or(path);
+        write_cri_path(out, p, offset)?;
     }
+    ends[n] = out.len();
+    n += 1;
 
-    let mut out = Vec::new();
-    write_array_len(&mut out, sections.len())?;
-    for section in sections {
-        out.extend_from_slice(&section);
+    match iri.query() {
+        Some(query) => write_cri_query(out, query.as_str(), offset)?,
+        None => out.push(if relative { 0xf6 } else { 0x80 }),
     }
-    Ok(out)
+    ends[n] = out.len();
+    n += 1;
+
+    match iri.fragment() {
+        Some(fragment) => {
+            let dec =
+                percent_decode_component(fragment.as_str(), PercentContext::Fragment, offset)?;
+            write_definite_text(out, &dec, Indicator::None)?;
+        }
+        None => out.push(0xf6),
+    }
+    ends[n] = out.len();
+    n += 1;
+
+    while n > 0 {
+        let prev = if n == 1 { array_pos + 1 } else { ends[n - 2] };
+        if matches!(&out[prev..ends[n - 1]], [0xf6] | [0x80]) {
+            out.truncate(prev);
+            n -= 1;
+        } else {
+            break;
+        }
+    }
+    if relative && n == 1 && out[array_pos + 1..] == [0] {
+        // The empty URI reference has the interchange form [].
+        out.truncate(array_pos + 1);
+        n = 0;
+    }
+    out[array_pos] = 0x80 | n as u8;
+    Ok(())
 }
 
-fn trim_cri_defaults(sections: &mut Vec<Vec<u8>>) {
-    while sections
-        .last()
-        .is_some_and(|section| section.as_slice() == [0xf6] || section.as_slice() == [0x80])
-    {
-        sections.pop();
-    }
-}
-
-fn cri_scheme_bytes(scheme: &str) -> Result<Vec<u8>, Error> {
+fn write_cri_scheme(out: &mut Vec<u8>, scheme: &str) -> Result<(), Error> {
     let lower = scheme.to_ascii_lowercase();
     if let Some(number) = cri_scheme_number(&lower) {
-        Ok(write_i128(-1 - i128::from(number)))
+        write_int(out, -1 - i128::from(number));
+        Ok(())
     } else {
-        cri_text_bytes(&lower)
+        write_definite_text(out, &lower, Indicator::None)
     }
 }
 
@@ -120,20 +134,18 @@ fn cri_scheme_number(scheme: &str) -> Option<u64> {
     }
 }
 
-fn cri_no_authority_bytes(path: &str) -> Vec<u8> {
-    if path.is_empty() || path.starts_with('/') {
-        write_simple_value(22)
-    } else {
-        write_simple_value(21)
-    }
-}
-
-fn cri_discard(mut path: &str, offset: usize) -> Result<(Vec<u8>, &str), Error> {
+fn write_cri_discard<'a>(
+    out: &mut Vec<u8>,
+    mut path: &'a str,
+    offset: usize,
+) -> Result<&'a str, Error> {
     if path.is_empty() {
-        return Ok((write_i128(0), path));
+        out.push(0);
+        return Ok(path);
     }
     if path.starts_with('/') {
-        return Ok((write_simple_value(21), path));
+        out.push(0xf5);
+        return Ok(path);
     }
     let mut discard = 1;
     while let Some(rest) = path.strip_prefix("../") {
@@ -155,23 +167,30 @@ fn cri_discard(mut path: &str, offset: usize) -> Result<(Vec<u8>, &str), Error> 
             }
         }
     }
-    Ok((write_i128(discard), path))
+    write_int(out, discard);
+    Ok(path)
 }
 
-fn cri_authority_bytes(authority: &iref::iri::Authority, offset: usize) -> Result<Vec<u8>, Error> {
-    let mut items = Vec::new();
+fn write_cri_authority(
+    out: &mut Vec<u8>,
+    authority: &iref::iri::Authority,
+    offset: usize,
+) -> Result<(), Error> {
+    let header_pos = out.len();
+    out.push(0);
+    let mut count = 0usize;
+
     if let Some(user_info) = authority.user_info() {
-        items.push(write_simple_value(20));
-        items.push(cri_text_bytes(&percent_decode_component(
-            user_info.as_str(),
-            PercentContext::UserInfo,
-            offset,
-        )?)?);
+        out.push(0xf4);
+        let dec = percent_decode_component(user_info.as_str(), PercentContext::UserInfo, offset)?;
+        write_definite_text(out, &dec, Indicator::None)?;
+        count += 2;
     }
 
     let host = authority.host().as_str();
-    if let Some(bytes) = host_ip_bytes(host, offset)? {
-        items.push(cri_bytes_bytes(&bytes)?);
+    if let Some(ip) = host_ip(host, offset)? {
+        write_definite_bytes(out, ip.as_slice(), Indicator::None)?;
+        count += 1;
     } else {
         for label in host.split('.') {
             let label = percent_decode_component(label, PercentContext::Host, offset)?;
@@ -181,7 +200,8 @@ fn cri_authority_bytes(authority: &iref::iri::Authority, offset: usize) -> Resul
                     "CRI host labels cannot contain dots",
                 ));
             }
-            items.push(cri_text_bytes(&label.to_lowercase())?);
+            write_definite_text(out, &label.to_lowercase(), Indicator::None)?;
+            count += 1;
         }
     }
 
@@ -190,18 +210,39 @@ fn cri_authority_bytes(authority: &iref::iri::Authority, offset: usize) -> Resul
             .as_str()
             .parse::<u16>()
             .map_err(|_| Error::semantic(offset, "CRI port must fit in u16"))?;
-        items.push(write_i128(i128::from(n)));
+        write_int(out, i128::from(n));
+        count += 1;
     }
 
-    let mut out = Vec::new();
-    write_array_len(&mut out, items.len())?;
-    for item in items {
-        out.extend_from_slice(&item);
+    if count <= 23 {
+        out[header_pos] = 0x80 | count as u8;
+    } else {
+        let mut hdr = [0u8; 9];
+        let hdr_len = encode_uint(&mut hdr, 4, count as u64, Indicator::None)
+            .expect("definite array header is infallible");
+        let end = out.len();
+        out.resize(end + hdr_len - 1, 0);
+        out.copy_within(header_pos + 1..end, header_pos + hdr_len);
+        out[header_pos..header_pos + hdr_len].copy_from_slice(&hdr[..hdr_len]);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn host_ip_bytes(host: &str, offset: usize) -> Result<Option<Vec<u8>>, Error> {
+enum HostIp {
+    V4([u8; 4]),
+    V6([u8; 16]),
+}
+
+impl HostIp {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::V4(b) => b,
+            Self::V6(b) => b,
+        }
+    }
+}
+
+fn host_ip(host: &str, offset: usize) -> Result<Option<HostIp>, Error> {
     if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         if inner.starts_with(['v', 'V']) {
             return Err(Error::semantic(
@@ -215,72 +256,38 @@ fn host_ip_bytes(host: &str, offset: usize) -> Result<Option<Vec<u8>>, Error> {
                 "CRI zone identifiers are not supported",
             ));
         }
-        return parse_ipv6(inner, offset).map(|bytes| Some(bytes.to_vec()));
+        return parse_ipv6(inner, offset).map(|b| Some(HostIp::V6(b)));
     }
 
     if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') && host.contains('.') {
-        return Ok(parse_ipv4(host, offset).ok().map(|bytes| bytes.to_vec()));
+        return Ok(parse_ipv4(host, offset).ok().map(HostIp::V4));
     }
 
     Ok(None)
 }
 
-fn cri_path_bytes(path: &str, offset: usize) -> Result<Vec<u8>, Error> {
-    let segments = path.split('/');
-    let mut out = Vec::new();
-    write_array_len(&mut out, segments.clone().count())?;
-    for segment in segments {
+fn write_cri_path(out: &mut Vec<u8>, path: &str, offset: usize) -> Result<(), Error> {
+    write_array_len(out, path.bytes().filter(|&b| b == b'/').count() + 1)?;
+    for segment in path.split('/') {
         let segment = percent_decode_component(segment, PercentContext::Path, offset)?;
-        if segment == "." || segment == ".." {
+        if &*segment == "." || &*segment == ".." {
             return Err(Error::semantic(
                 offset,
                 "CRI paths cannot contain dot segments",
             ));
         }
-        write_definite_text(&mut out, &segment, Indicator::None)?;
+        write_definite_text(out, &segment, Indicator::None)?;
     }
-    Ok(out)
+    Ok(())
 }
 
-fn cri_query_bytes(query: &str, offset: usize) -> Result<Vec<u8>, Error> {
-    let params: Vec<&str> = query.split('&').collect();
-    let mut out = Vec::new();
-    write_array_len(&mut out, params.len())?;
-    for param in params {
+fn write_cri_query(out: &mut Vec<u8>, query: &str, offset: usize) -> Result<(), Error> {
+    write_array_len(out, query.bytes().filter(|&b| b == b'&').count() + 1)?;
+    for param in query.split('&') {
         let param = percent_decode_component(param, PercentContext::Query, offset)?;
-        write_definite_text(&mut out, &param, Indicator::None)?;
+        write_definite_text(out, &param, Indicator::None)?;
     }
-    Ok(out)
-}
-
-fn cri_text_bytes(text: &str) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    write_definite_text(&mut out, text, Indicator::None)?;
-    Ok(out)
-}
-
-fn cri_bytes_bytes(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    write_definite_bytes(&mut out, bytes, Indicator::None)?;
-    Ok(out)
-}
-
-fn write_empty_array() -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    write_array_len(&mut out, 0)?;
-    Ok(out)
-}
-
-// CRI only uses the one-byte simple values false, true and null.
-fn write_simple_value(value: u8) -> Vec<u8> {
-    debug_assert!(value <= 23);
-    alloc::vec![0xe0 | value]
-}
-
-fn write_i128(value: i128) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_int(&mut out, value);
-    out
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -292,12 +299,15 @@ enum PercentContext {
     Fragment,
 }
 
-fn percent_decode_component(
-    input: &str,
+fn percent_decode_component<'a>(
+    input: &'a str,
     context: PercentContext,
     offset: usize,
-) -> Result<String, Error> {
+) -> Result<Cow<'a, str>, Error> {
     let bytes = input.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Ok(Cow::Borrowed(input));
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
@@ -317,6 +327,7 @@ fn percent_decode_component(
         }
     }
     String::from_utf8(out)
+        .map(Cow::Owned)
         .map_err(|_| Error::semantic(offset, "CRI percent-decoded text is not UTF-8"))
 }
 

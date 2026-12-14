@@ -948,7 +948,7 @@ fn flattened_integer_collisions_fail_and_custom_struct_fields_keep_their_options
             value
         );
     }
-    let unknown = cbor2::cdn_to_vec(r#"{"id":1,"unrecognized":true}"#).unwrap();
+    let unknown = cbor2::to_vec(&cbor2::cbor!({"id": 1, "unrecognized": true}).unwrap()).unwrap();
     assert!(cbor2::from_slice::<Message>(&unknown).is_err());
 }
 
@@ -985,7 +985,7 @@ fn flattened_struct_honors_serde_container_conversions() {
         id: 7,
         extra: [("x".into(), 8)].into(),
     };
-    let wire = cbor2::cdn_to_vec(r#"{"id":7, "x":8}"#).unwrap();
+    let wire = cbor2::to_vec(&cbor2::cbor!({"id": 7, "x": 8}).unwrap()).unwrap();
     assert_eq!(cbor2::to_vec(&record).unwrap(), wire);
     assert_eq!(cbor2::from_slice::<Record>(&wire).unwrap(), record);
     assert_eq!(cbor2::from_reader::<Record, _>(&wire[..]).unwrap(), record);
@@ -1012,26 +1012,6 @@ fn flattened_struct_honors_serde_container_conversions() {
 }
 
 #[test]
-fn older_flatten_helpers_still_map_wrapped_labels() {
-    use cbor2::__private as legacy;
-    const KEYS: &[(&str, i128)] = &[("alg", 1)];
-    let tagged = cbor2::cdn_to_vec(r#"{100(1): 7, "x": 9}"#).unwrap();
-    let mut de = cbor2::de::Deserializer::from_slice(&tagged);
-    let map: BTreeMap<String, u8> = legacy::flatten_deserialize(&mut de, KEYS).unwrap();
-    assert_eq!(map, [("alg".into(), 7), ("x".into(), 9)].into());
-    let mut bytes = Vec::new();
-    let mut ser = cbor2::ser::Serializer::from(&mut bytes);
-    legacy::flatten_serialize(&map, &mut ser, Some(18), KEYS).unwrap();
-    assert_eq!(bytes, cbor2::cdn_to_vec(r#"18({1: 7, "x": 9})"#).unwrap());
-
-    let tagged = cbor2::from_slice::<Value>(&tagged).unwrap();
-    let fields = legacy::__cbor2_flatten_deserialize(tagged, KEYS).unwrap();
-    assert_eq!(fields, Value::serialized(&map).unwrap());
-    let wire = legacy::__cbor2_flatten_serialize(fields, Some(18), KEYS).unwrap();
-    assert_eq!(cbor2::to_vec(&wire).unwrap(), bytes);
-}
-
-#[test]
 fn flattened_discriminator_is_not_an_extension() {
     #[derive(Debug, PartialEq, Cbor)]
     #[serde(tag = "kind", deny_unknown_fields)]
@@ -1047,7 +1027,7 @@ fn flattened_discriminator_is_not_an_extension() {
     let bytes = cbor2::to_vec(&message).unwrap();
     assert_eq!(
         bytes,
-        cbor2::cdn_to_vec(r#"{"kind":"Message","id":7,"x":1}"#).unwrap()
+        cbor2::to_vec(&cbor2::cbor!({"kind": "Message", "id": 7, "x": 1}).unwrap()).unwrap()
     );
     assert_eq!(cbor2::from_slice::<Message>(&bytes).unwrap(), message);
     assert_eq!(
@@ -1058,11 +1038,12 @@ fn flattened_discriminator_is_not_an_extension() {
     assert_eq!(value.deserialized::<Message>().unwrap(), message);
     let canonical = cbor2::to_canonical_vec(&message).unwrap();
     assert_eq!(cbor2::from_slice::<Message>(&canonical).unwrap(), message);
-    let bare = cbor2::cdn_to_vec(r#"{"id":7,"x":1}"#).unwrap();
+    let bare = cbor2::to_vec(&cbor2::cbor!({"id": 7, "x": 1}).unwrap()).unwrap();
     assert_eq!(cbor2::from_slice::<Message>(&bare).unwrap(), message);
     // Discriminator value is ignored on CBOR decode, and Visitor::expecting
     // names the real struct without internal sentinel characters.
-    let ignored_value = cbor2::cdn_to_vec(r#"{"kind":[1,2],"id":7,"x":1}"#).unwrap();
+    let ignored_value =
+        cbor2::to_vec(&cbor2::cbor!({"kind": [1, 2], "id": 7, "x": 1}).unwrap()).unwrap();
     assert_eq!(
         cbor2::from_slice::<Message>(&ignored_value).unwrap(),
         message
@@ -1090,7 +1071,12 @@ fn flattened_discriminator_is_not_an_extension() {
         .to_string();
     assert!(expecting_err.contains("struct Message"), "{expecting_err}");
     assert!(!expecting_err.contains('\0'), "{expecting_err:?}");
-    let duplicate = cbor2::cdn_to_vec(r#"{"kind":"Message","kind":"Message","id":7}"#).unwrap();
+    let duplicate = cbor2::to_vec(&Value::Map(vec![
+        ("kind".into(), "Message".into()),
+        ("kind".into(), "Message".into()),
+        ("id".into(), 7.into()),
+    ]))
+    .unwrap();
     assert!(cbor2::from_slice::<Message>(&duplicate).is_err());
     message.extra.insert("kind".into(), 4);
     assert!(cbor2::to_vec(&message).is_err());
@@ -1103,15 +1089,51 @@ fn flattened_discriminator_is_not_an_extension() {
         id: u8,
     }
     let mut open = Open {
-        extra: BTreeMap::new(),
+        extra: [("x".into(), 1.into())].into(),
         id: 9,
     };
     let bytes = cbor2::to_vec(&open).unwrap();
     let decoded = cbor2::from_slice::<Open>(&bytes).unwrap();
     assert_eq!(decoded, open);
     assert_eq!(cbor2::to_vec(&decoded).unwrap(), bytes);
+    // Human-readable formats (JSON) also strip the discriminator without
+    // leaking it into the flattened extension map, and reject duplicates.
+    let open_json = serde_json::to_string(&open).unwrap();
+    assert_eq!(open_json, r#"{"type":"Open","x":1,"id":9}"#);
+    assert_eq!(serde_json::from_str::<Open>(&open_json).unwrap(), open);
+    assert_eq!(
+        serde_json::from_str::<Open>(r#"{"x":1,"id":9}"#).unwrap(),
+        open
+    );
+    assert!(serde_json::from_str::<Open>(r#"{"type":"Open","type":"Open","id":9}"#).is_err());
     open.extra.insert("type".into(), "other".into());
     assert!(cbor2::to_vec(&open).is_err());
+
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct ExtraStruct {
+        x: u8,
+    }
+    #[derive(Debug, PartialEq, Cbor)]
+    #[serde(tag = "kind", deny_unknown_fields)]
+    struct TaggedStruct {
+        id: u8,
+        #[serde(flatten)]
+        extra: ExtraStruct,
+    }
+    let tagged = TaggedStruct {
+        id: 7,
+        extra: ExtraStruct { x: 1 },
+    };
+    let tagged_json = serde_json::to_string(&tagged).unwrap();
+    assert_eq!(tagged_json, r#"{"kind":"TaggedStruct","id":7,"x":1}"#);
+    assert_eq!(
+        serde_json::from_str::<TaggedStruct>(&tagged_json).unwrap(),
+        tagged
+    );
+    assert!(
+        serde_json::from_str::<TaggedStruct>(r#"{"kind":"TaggedStruct","id":7,"x":1,"z":2}"#)
+            .is_err()
+    );
 }
 
 #[test]
@@ -1126,6 +1148,6 @@ fn flattened_struct_serializes_serde_tag_when_all_fields_are_skipped() {
     let record = Record {
         _extra: [("x".into(), 8)].into(),
     };
-    let wire = cbor2::cdn_to_vec(r#"{"kind":"Record"}"#).unwrap();
+    let wire = cbor2::to_vec(&cbor2::cbor!({"kind": "Record"}).unwrap()).unwrap();
     assert_eq!(cbor2::to_vec(&record).unwrap(), wire);
 }

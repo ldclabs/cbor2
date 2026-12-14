@@ -6,8 +6,12 @@ use core::ops::Range;
 use serde::ser::{self, Error as _};
 
 use super::{Error, Integer, Value};
-use crate::core::{simple, tag, Decoder, Encoder, Header};
-use crate::ser::{key_for_field_cursor, parse_struct_marker, KeyCursor, StructShape, VecWriter};
+use crate::core::{simple, tag, Encoder, Header};
+use crate::de::SliceSource;
+use crate::ser::{
+    check_tag_tuple_variant, classify_newtype_variant, extract_simple, key_for_field_cursor,
+    parse_struct_marker, KeyCursor, NewtypeVariantKind, StructShape, TagPairState, VecWriter,
+};
 
 /// The map key ordering used by deterministic encoding.
 ///
@@ -256,16 +260,29 @@ pub(crate) fn serialize_to_vec<T: ?Sized + ser::Serialize>(
     order: KeyOrder,
 ) -> Result<Vec<u8>, crate::ser::Error> {
     let mut out = Vec::new();
+    serialize_to_vec_into(value, &mut out, order)?;
+    Ok(out)
+}
+
+pub(crate) fn serialize_to_vec_into<T: ?Sized + ser::Serialize>(
+    value: &T,
+    out: &mut Vec<u8>,
+    order: KeyOrder,
+) -> Result<(), crate::ser::Error> {
+    let start = out.len();
     let mut scratch = Scratch::default();
     let mut saw_neg_zero = false;
-    value.serialize(CanonicalSerializer {
-        out: &mut out,
+    let result = value.serialize(CanonicalSerializer {
+        out,
         scratch: &mut scratch,
         order,
         depth: crate::de::DEFAULT_RECURSION_LIMIT,
         saw_neg_zero: &mut saw_neg_zero,
-    })?;
-    Ok(out)
+    });
+    if result.is_err() {
+        out.truncate(start);
+    }
+    result
 }
 
 #[inline]
@@ -335,9 +352,9 @@ fn finalize_bignum_tag(
 ) -> Result<(), crate::ser::Error> {
     debug_assert!(matches!(tag_number, tag::BIGPOS | tag::BIGNEG));
     if out.get(body_start).is_some_and(|&b| (b >> 5) == 2) {
-        let mut decoder = Decoder::from(&out[body_start..]);
-        if let Ok(Header::Bytes(Some(len))) = decoder.pull_slice() {
-            let payload_start = body_start + decoder.offset();
+        let mut source = SliceSource::new(&out[body_start..]);
+        if let Ok(Header::Bytes(Some(len))) = source.pull_header() {
+            let payload_start = body_start + source.offset();
             let payload_end = payload_start + len;
             if payload_end == out.len() {
                 let first = out[payload_start..payload_end]
@@ -517,10 +534,10 @@ impl<'a> CanonicalSerializer<'a> {
     }
 
     fn wire(self, bytes: &[u8], zero: bool) -> Result<(), crate::ser::Error> {
-        let mut decoder = Decoder::from(bytes);
-        let header = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
-        self.wire_header(&mut decoder, header, zero)?;
-        if !decoder.is_exhausted() {
+        let mut source = SliceSource::new(bytes);
+        let header = source.pull_header().map_err(crate::ser::Error::custom)?;
+        self.wire_header(&mut source, header, zero)?;
+        if !source.is_exhausted() {
             return Err(crate::ser::Error::msg("trailing data after raw CBOR item"));
         }
         Ok(())
@@ -530,7 +547,7 @@ impl<'a> CanonicalSerializer<'a> {
     // undefined. Reuse the same map buffers as the serde path.
     fn wire_header(
         mut self,
-        decoder: &mut Decoder<&[u8]>,
+        source: &mut SliceSource<'_>,
         header: Header,
         zero: bool,
     ) -> Result<(), crate::ser::Error> {
@@ -543,9 +560,9 @@ impl<'a> CanonicalSerializer<'a> {
             Header::Simple(x) => enc.simple(x)?,
             Header::Float(x) => emit_canonical_float(self.out, x, zero, self.saw_neg_zero)?,
             Header::Break => return Err(crate::ser::Error::msg("unexpected break")),
-            Header::Bytes(Some(len)) => enc.bytes(decoder.borrow_body(len)?)?,
+            Header::Bytes(Some(len)) => enc.bytes(source.take_slice(len)?)?,
             Header::Text(Some(len)) => {
-                let text = core::str::from_utf8(decoder.borrow_body(len)?)
+                let text = core::str::from_utf8(source.take_slice(len)?)
                     .map_err(|_| crate::ser::Error::msg("invalid UTF-8"))?;
                 enc.text(text)?;
             }
@@ -553,13 +570,13 @@ impl<'a> CanonicalSerializer<'a> {
                 let text = matches!(header, Header::Text(_));
                 self.out.push(0);
                 loop {
-                    let len = match decoder.pull_slice().map_err(crate::ser::Error::custom)? {
+                    let len = match source.pull_header().map_err(crate::ser::Error::custom)? {
                         Header::Break => break,
                         Header::Text(Some(n)) if text => n,
                         Header::Bytes(Some(n)) if !text => n,
                         _ => return Err(crate::ser::Error::msg("invalid string segment")),
                     };
-                    let body = decoder.borrow_body(len)?;
+                    let body = source.take_slice(len)?;
                     if text {
                         core::str::from_utf8(body)
                             .map_err(|_| crate::ser::Error::msg("invalid UTF-8"))?;
@@ -575,8 +592,8 @@ impl<'a> CanonicalSerializer<'a> {
                     enc.tag(t)?;
                 }
                 let start = self.out.len();
-                let inner = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
-                self.sub(next).wire_header(decoder, inner, zero)?;
+                let inner = source.pull_header().map_err(crate::ser::Error::custom)?;
+                self.sub(next).wire_header(source, inner, zero)?;
                 if bignum {
                     finalize_bignum_tag(self.out, start, t)?;
                 }
@@ -585,11 +602,11 @@ impl<'a> CanonicalSerializer<'a> {
                 enc.array(Some(len.unwrap_or(0)))?;
                 let mut count = 0;
                 while len != Some(count) {
-                    let item = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
+                    let item = source.pull_header().map_err(crate::ser::Error::custom)?;
                     if len.is_none() && item == Header::Break {
                         break;
                     }
-                    self.sub(next).wire_header(decoder, item, zero)?;
+                    self.sub(next).wire_header(source, item, zero)?;
                     count += 1;
                 }
                 if len.is_none() {
@@ -599,14 +616,14 @@ impl<'a> CanonicalSerializer<'a> {
             Header::Map(len) => {
                 let mut map = self.into_map(len, next);
                 while len != Some(map.entries.len()) {
-                    let header = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
+                    let header = source.pull_header().map_err(crate::ser::Error::custom)?;
                     if len.is_none() && header == Header::Break {
                         break;
                     }
-                    let key = map.key(|ser| ser.wire_header(decoder, header, zero))?;
-                    let header = decoder.pull_slice().map_err(crate::ser::Error::custom)?;
+                    let key = map.key(|ser| ser.wire_header(source, header, zero))?;
+                    let header = source.pull_header().map_err(crate::ser::Error::custom)?;
                     let start = map.arena.len();
-                    map.nested().wire_header(decoder, header, zero)?;
+                    map.nested().wire_header(source, header, zero)?;
                     map.entries.push(MapEntry {
                         key,
                         value_start: start,
@@ -785,17 +802,15 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
         variant: &'static str,
         value: &T,
     ) -> Result<(), crate::ser::Error> {
-        match (name, variant) {
-            (crate::simple::NAME, crate::simple::VALUE) => {
+        match classify_newtype_variant(name, variant) {
+            NewtypeVariantKind::Simple => {
                 self.check_depth()?;
-                let simple = value
-                    .serialize(crate::simple::SimpleValueSerializer)
-                    .map_err(|_| crate::ser::Error::msg("expected CBOR simple value"))?;
+                let simple = extract_simple::<_, crate::ser::Error>(value)?;
                 Encoder::from(VecWriter(self.out)).simple(simple.value())?;
                 Ok(())
             }
-            (crate::tag::NAME, crate::tag::UNTAGGED) => value.serialize(self),
-            _ => {
+            NewtypeVariantKind::Untagged => value.serialize(self),
+            NewtypeVariantKind::Normal => {
                 let next = self.check_depth()?;
                 let mut enc = Encoder::from(VecWriter(&mut *self.out));
                 enc.map(Some(1))?;
@@ -861,14 +876,10 @@ impl<'a> ser::Serializer for CanonicalSerializer<'a> {
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, crate::ser::Error> {
         let next = self.check_depth()?;
-        if (name, variant) == (crate::tag::NAME, crate::tag::TAGGED) {
-            if len != 2 {
-                return Err(crate::ser::Error::msg("invalid tag input"));
-            }
+        if check_tag_tuple_variant::<crate::ser::Error>(name, variant, len)? {
             return Ok(CanonicalTupleVariant::Tag {
                 ser: self.with_depth(next),
-                tag: None,
-                done: false,
+                state: TagPairState::default(),
             });
         }
         let inner_depth = next
@@ -1031,8 +1042,7 @@ impl ser::SerializeTupleStruct for CanonicalSeq<'_> {
 enum CanonicalTupleVariant<'a> {
     Tag {
         ser: CanonicalSerializer<'a>,
-        tag: Option<u64>,
-        done: bool,
+        state: TagPairState<()>,
     },
     Tuple(CanonicalSeq<'a>),
 }
@@ -1047,30 +1057,17 @@ impl ser::SerializeTupleVariant for CanonicalTupleVariant<'_> {
         value: &T,
     ) -> Result<(), crate::ser::Error> {
         match self {
-            Self::Tag { ser, tag, done } => {
-                if tag.is_none() {
-                    let t = value
-                        .serialize(crate::tag::TagNumberSerializer)
-                        .map_err(|_| crate::ser::Error::msg("expected tag"))?;
-                    *tag = Some(t);
-                    return Ok(());
-                }
-                if *done {
-                    return Err(crate::ser::Error::msg("invalid tag input"));
-                }
-                let t = tag.expect("tag number was recorded");
+            Self::Tag { ser, state } => state.step(value, |t, val| {
                 let depth = ser.depth;
                 if matches!(t, tag::BIGPOS | tag::BIGNEG) {
                     let body_start = ser.out.len();
-                    value.serialize(ser.sub(depth))?;
-                    finalize_bignum_tag(ser.out, body_start, t)?;
+                    val.serialize(ser.sub(depth))?;
+                    finalize_bignum_tag(ser.out, body_start, t)
                 } else {
                     Encoder::from(VecWriter(&mut *ser.out)).tag(t)?;
-                    value.serialize(ser.sub(depth))?;
+                    val.serialize(ser.sub(depth))
                 }
-                *done = true;
-                Ok(())
-            }
+            }),
             Self::Tuple(seq) => seq.push(value),
         }
     }
@@ -1078,12 +1075,7 @@ impl ser::SerializeTupleVariant for CanonicalTupleVariant<'_> {
     #[inline]
     fn end(self) -> Result<(), crate::ser::Error> {
         match self {
-            Self::Tag {
-                tag: Some(_),
-                done: true,
-                ..
-            } => Ok(()),
-            Self::Tag { .. } => Err(crate::ser::Error::msg("invalid tag input")),
+            Self::Tag { state, .. } => state.finish::<crate::ser::Error>().map(|_| ()),
             Self::Tuple(seq) => seq.finish(),
         }
     }

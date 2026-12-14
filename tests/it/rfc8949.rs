@@ -249,12 +249,15 @@ fn diagnostic_notation() {
 
         // Parsing the text yields the same item, in preferred form unless
         // the notation keeps an indefinite length.
-        let parsed = cbor2::cdn_to_vec(text).unwrap();
-        assert_eq!(cbor2::cdn_to_vec(rendered).unwrap(), parsed, "{rendered}");
-        let item = |bytes: &[u8]| cbor2::to_vec(&cbor2::from_slice::<Value>(bytes).unwrap());
-        assert_eq!(item(&parsed).unwrap(), item(&bytes).unwrap(), "{text}");
-        if text.contains('_') {
-            assert_eq!(parsed, bytes, "{text}");
+        #[cfg(feature = "cdn-parse")]
+        {
+            let parsed = cbor2::cdn_to_vec(text).unwrap();
+            assert_eq!(cbor2::cdn_to_vec(rendered).unwrap(), parsed, "{rendered}");
+            let item = |bytes: &[u8]| cbor2::to_vec(&cbor2::from_slice::<Value>(bytes).unwrap());
+            assert_eq!(item(&parsed).unwrap(), item(&bytes).unwrap(), "{text}");
+            if text.contains('_') {
+                assert_eq!(parsed, bytes, "{text}");
+            }
         }
     }
 }

@@ -43,7 +43,7 @@ pub trait Write {
     /// Writes a single byte.
     ///
     /// The default implementation forwards to [`write_all`](Self::write_all).
-    #[inline]
+    #[inline(always)]
     fn write_byte(&mut self, byte: u8) -> Result<(), Error> {
         self.write_all(&[byte])
     }
@@ -76,7 +76,7 @@ impl<T: std::io::Read> Read for T {
 
 #[cfg(feature = "std")]
 impl<T: std::io::Write> Write for T {
-    #[inline]
+    #[inline(always)]
     fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
         std::io::Write::write_all(self, data)
     }

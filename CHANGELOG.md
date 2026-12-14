@@ -1,5 +1,57 @@
 # Changelog
 
+## [1.3.0] - 2026-12-14
+
+### Changed
+
+* Gate the Concise Diagnostic Notation text compiler (`cdn` module,
+  `cdn_to_vec`, `cdn_to_vec_with_limit`, `cdn_sequence_to_vec`,
+  `cdn_sequence_to_vec_with_limit` and `from_cdn`) behind an opt-in
+  `cdn-parse` feature (implied by `cdn`, `cdn-hash` and `cdn-cri`).
+  Diagnostic rendering (`to_cdn*`, `diagnostic*`, `Value::Display` and
+  `RawValue::Display`) remains available under `alloc` and `std` by default.
+
+### Added
+
+* `to_vec_into`, `to_canonical_vec_into` and `to_canonical_vec_into_with`
+  append CBOR directly to an existing `Vec<u8>` using capacity reservation
+  hints (with transactional rollback on canonical encoding errors).
+* Implement `serde::Deserializer<'de>` and `IntoDeserializer<'de>` for
+  `&'de Value`, enabling zero-copy `&'de str` and `&'de [u8]` borrowing from
+  in-memory dynamic values.
+* `de::Deserializer::write_cdn_item` renders consecutive CBOR sequence items as
+  CDN text into a reused `String` in a single pass.
+
+### Fixed
+
+* Preserve signaling-NaN bit patterns when serializing `Value::Float` through
+  preferred `f32` narrowing.
+* Enforce the 4096-byte primitive bignum padding limit in `Value` deserialization,
+  matching the streaming and slice decoders.
+* Strip a struct `#[serde(tag = "...")]` discriminator during human-readable
+  deserialization (such as `serde_json`) when combined with `#[serde(flatten)]`,
+  matching CBOR decoding and rejecting duplicate discriminators.
+
+### Performance
+
+* Replace the `Decoder`-backed `SliceSource` with a lightweight, destructor-free
+  byte cursor, removing pushback checks from `from_slice` and `validate_slice`.
+* Combine CBOR string header and payload reservation/writes via
+  `io::Write::write_prefixed`, implement `VecWriter::write_byte`, and reserve
+  output capacity in `serialize_map`.
+* Eliminate double `validate_slice` walks when deserializing `RawValue` from
+  `cbor2::de::Deserializer` and `Value`.
+* Render `RawValue::Display` and slice-backed diagnostics directly without
+  temporary `String` allocations or upfront 1 KiB stack buffer zeroing, and
+  stream CLI diagnostic output (`cbor` / `cbor decode`) in a single pass.
+* Avoid intermediate `Vec` allocations when encoding CRI literals in CDN.
+
+### Removed
+
+* Remove legacy `cbor2::__private` flatten compatibility entry points and the
+  `cbor2-derive` `runtime-1-2-*` feature flags used only by older pre-1.2.2
+  derive/runtime combinations.
+
 ## [1.2.3] - 2026-12-12
 
 No library code changes since 1.2.2.

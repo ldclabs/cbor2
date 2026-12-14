@@ -5,7 +5,10 @@ use serde::ser::{
 };
 
 use super::{Error, Integer, Value};
-use crate::ser::{KeyCursor, StructShape};
+use crate::ser::{
+    check_tag_tuple_variant, classify_newtype_variant, extract_simple, KeyCursor,
+    NewtypeVariantKind, StructShape, TagPairState,
+};
 
 // Struct field keys follow the same COSE-style rule as the streaming
 // serializer: fields named in the container's key table become integer
@@ -49,14 +52,10 @@ impl ser::Serialize for Value {
                 acc.end()
             }
 
-            Value::Float(x) => {
-                let y = *x as f32;
-                if (y as f64).to_bits() == x.to_bits() {
-                    serializer.serialize_f32(y)
-                } else {
-                    serializer.serialize_f64(*x)
-                }
-            }
+            Value::Float(x) => match crate::core::f64_to_f32(*x) {
+                Some(bits) => serializer.serialize_f32(f32::from_bits(bits)),
+                None => serializer.serialize_f64(*x),
+            },
 
             Value::Integer(x) => {
                 if let Ok(x) = u64::try_from(*x) {
@@ -102,17 +101,14 @@ macro_rules! mkserialize {
     };
 }
 
-struct Named<T> {
-    name: &'static str,
-    data: T,
-    tag: Option<Tagged>,
-    keys: &'static str,
-    key_cursor: KeyCursor,
+enum TupleVariant {
+    Tag(TagPairState<Value>),
+    Tuple(&'static str, Serializer<Vec<Value>>),
 }
 
-struct Tagged {
-    tag: Option<u64>,
-    val: Option<Value>,
+struct StructVariant {
+    name: &'static str,
+    map: Serializer<StructMap>,
 }
 
 struct Map {
@@ -200,10 +196,10 @@ impl ser::Serializer for Serializer<()> {
     type SerializeSeq = Serializer<Vec<Value>>;
     type SerializeTuple = Serializer<Vec<Value>>;
     type SerializeTupleStruct = Serializer<TaggedArray>;
-    type SerializeTupleVariant = Serializer<Named<Vec<Value>>>;
+    type SerializeTupleVariant = TupleVariant;
     type SerializeMap = Serializer<Map>;
     type SerializeStruct = Serializer<StructMap>;
-    type SerializeStructVariant = Serializer<Named<StructFields>>;
+    type SerializeStructVariant = StructVariant;
 
     mkserialize! {
         serialize_bool(bool),
@@ -285,14 +281,10 @@ impl ser::Serializer for Serializer<()> {
         variant: &'static str,
         value: &U,
     ) -> Result<Value, Error> {
-        Ok(match (name, variant) {
-            (crate::simple::NAME, crate::simple::VALUE) => Value::Simple(
-                value
-                    .serialize(crate::simple::SimpleValueSerializer)
-                    .map_err(|_| ser::Error::custom("expected CBOR simple value"))?,
-            ),
-            (crate::tag::NAME, crate::tag::UNTAGGED) => Value::serialized(value)?,
-            _ => vec![(variant.into(), Value::serialized(value)?)].into(),
+        Ok(match classify_newtype_variant(name, variant) {
+            NewtypeVariantKind::Simple => Value::Simple(extract_simple(value)?),
+            NewtypeVariantKind::Untagged => Value::serialized(value)?,
+            NewtypeVariantKind::Normal => vec![(variant.into(), Value::serialized(value)?)].into(),
         })
     }
 
@@ -329,26 +321,12 @@ impl ser::Serializer for Serializer<()> {
         variant: &'static str,
         length: usize,
     ) -> Result<Self::SerializeTupleVariant, Error> {
-        let is_tag = (name, variant) == (crate::tag::NAME, crate::tag::TAGGED);
-        if is_tag && length != 2 {
-            return Err(Error::custom("invalid tag input"));
+        if check_tag_tuple_variant::<Error>(name, variant, length)? {
+            return Ok(TupleVariant::Tag(TagPairState::default()));
         }
-        Ok(Serializer(
-            Named {
-                name: variant,
-                data: if is_tag {
-                    Vec::new()
-                } else {
-                    Vec::with_capacity(length)
-                },
-                tag: is_tag.then_some(Tagged {
-                    tag: None,
-                    val: None,
-                }),
-                keys: "",
-                key_cursor: KeyCursor::default(),
-            },
-            Some(length),
+        Ok(TupleVariant::Tuple(
+            variant,
+            Serializer(Vec::with_capacity(length), Some(length)),
         ))
     }
 
@@ -393,21 +371,9 @@ impl ser::Serializer for Serializer<()> {
         variant: &'static str,
         length: usize,
     ) -> Result<Self::SerializeStructVariant, Error> {
-        let marker = crate::ser::parse_struct_marker(name);
-        let keys = marker.as_ref().map_or("", |marker| marker.keys);
-        Ok(Serializer(
-            Named {
-                name: variant,
-                data: StructFields::new(
-                    marker.as_ref().map_or(StructShape::Map, |m| m.shape),
-                    length,
-                ),
-                tag: None,
-                keys,
-                key_cursor: KeyCursor::default(),
-            },
-            Some(length),
-        ))
+        let mut map = self.serialize_struct(name, length)?;
+        map.0.tag = None;
+        Ok(StructVariant { name: variant, map })
     }
 
     #[inline]
@@ -440,15 +406,12 @@ impl ser::SerializeTuple for Serializer<Vec<Value>> {
 
     #[inline]
     fn serialize_element<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
-        self.check_push(self.0.len())?;
-        self.0.push(Value::serialized(value)?);
-        Ok(())
+        ser::SerializeSeq::serialize_element(self, value)
     }
 
     #[inline]
     fn end(self) -> Result<Value, Error> {
-        self.check_len(self.0.len())?;
-        Ok(self.0.into())
+        ser::SerializeSeq::end(self)
     }
 }
 
@@ -470,48 +433,30 @@ impl ser::SerializeTupleStruct for Serializer<TaggedArray> {
     }
 }
 
-impl ser::SerializeTupleVariant for Serializer<Named<Vec<Value>>> {
+impl ser::SerializeTupleVariant for TupleVariant {
     type Ok = Value;
     type Error = Error;
 
     #[inline]
     fn serialize_field<U: ?Sized + ser::Serialize>(&mut self, value: &U) -> Result<(), Error> {
-        let limit = self.1;
-        match self.0.tag.as_mut() {
-            Some(tag) => match tag.tag {
-                None => match value.serialize(crate::tag::TagNumberSerializer) {
-                    Ok(t) => tag.tag = Some(t),
-                    Err(..) => return Err(ser::Error::custom("expected tag")),
-                },
-
-                Some(_) if tag.val.is_some() => return Err(Error::custom("invalid tag input")),
-                Some(_) => tag.val = Some(Value::serialized(value)?),
-            },
-
-            None => {
-                if limit.is_some_and(|n| self.0.data.len() >= n) {
-                    return Err(Error::custom(crate::ser::BAD_LENGTH));
-                }
-                self.0.data.push(Value::serialized(value)?);
-            }
+        match self {
+            Self::Tag(state) => state.step(value, |_, v| Value::serialized(v)),
+            Self::Tuple(_, seq) => ser::SerializeSeq::serialize_element(seq, value),
         }
-
-        Ok(())
     }
 
     #[inline]
     fn end(self) -> Result<Value, Error> {
-        if self.0.tag.is_none() {
-            self.check_len(self.0.data.len())?;
+        match self {
+            Self::Tag(state) => {
+                let (t, v) = state.finish::<Error>()?;
+                Ok(Value::Tag(t, v.into()))
+            }
+            Self::Tuple(name, seq) => {
+                let items = ser::SerializeSeq::end(seq)?;
+                Ok(vec![(name.into(), items)].into())
+            }
         }
-        Ok(match self.0.tag {
-            Some(Tagged {
-                tag: Some(t),
-                val: Some(v),
-            }) => Value::Tag(t, v.into()),
-            Some(..) => return Err(ser::Error::custom("invalid tag input")),
-            None => vec![(self.0.name.into(), self.0.data.into())].into(),
-        })
     }
 }
 
@@ -579,7 +524,7 @@ impl ser::SerializeStruct for Serializer<StructMap> {
     }
 }
 
-impl ser::SerializeStructVariant for Serializer<Named<StructFields>> {
+impl ser::SerializeStructVariant for StructVariant {
     type Ok = Value;
     type Error = Error;
 
@@ -589,19 +534,13 @@ impl ser::SerializeStructVariant for Serializer<Named<StructFields>> {
         key: &'static str,
         value: &U,
     ) -> Result<(), Error> {
-        self.check_push(self.0.data.len())?;
-        let value = Value::serialized(value)?;
-        self.0
-            .data
-            .push(self.0.keys, &mut self.0.key_cursor, key, value);
-        Ok(())
+        ser::SerializeStruct::serialize_field(&mut self.map, key, value)
     }
 
     #[inline]
     fn end(self) -> Result<Value, Error> {
-        self.check_len(self.0.data.len())?;
-        let value = self.0.data.into_value();
-        Ok(vec![(self.0.name.into(), value)].into())
+        let value = ser::SerializeStruct::end(self.map)?;
+        Ok(vec![(self.name.into(), value)].into())
     }
 }
 

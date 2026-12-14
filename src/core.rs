@@ -179,6 +179,11 @@ impl<W: Write> From<W> for Encoder<W> {
 
 impl<W: Write> Encoder<W> {
     #[inline]
+    pub(crate) fn into_inner(self) -> W {
+        self.0
+    }
+
+    #[inline]
     pub(crate) fn reserve(&mut self, additional: usize) {
         self.0.reserve(additional);
     }
@@ -346,10 +351,8 @@ impl<W: Write> Encoder<W> {
     #[inline(always)]
     fn string(&mut self, major: u8, value: &[u8]) -> Result<(), crate::io::Error> {
         if value.len() <= 23 {
-            self.0.write_byte(major << 5 | value.len() as u8)?;
+            self.0.write_byte((major << 5) | value.len() as u8)?;
         } else {
-            // Small bodies use amortized growth. Reserve header and body
-            // together for large strings to avoid a second allocation.
             if value.len() >= 1024 {
                 self.reserve(value.len().saturating_add(9));
             }
@@ -566,9 +569,14 @@ impl<R: Read> Decoder<R> {
     /// Panics if a header is already buffered. Only push back the header
     /// returned by the immediately preceding `pull`.
     pub fn push(&mut self, header: Header) {
+        self.push_from(header, self.mark);
+    }
+
+    #[inline]
+    pub(crate) fn push_from(&mut self, header: Header, start: usize) {
         assert!(self.pushback.is_none(), "header already buffered");
         self.pushback = Some((header, self.offset));
-        self.offset = self.mark;
+        self.offset = start;
     }
 
     /// Returns the byte offset of the next item in the stream.
@@ -664,189 +672,6 @@ impl<R: Read> Decoder<R> {
                 _ => return Err(Error::Syntax(offset)),
             }
         }
-    }
-}
-
-// The slice-specialized decoding fast paths. They are available in every
-// configuration (the copy-free `validate_slice` builds on them without
-// `alloc`).
-impl Decoder<&[u8]> {
-    #[inline]
-    fn slice_eof_after_prefix(&mut self) -> Error {
-        self.reader = &self.reader[1..];
-        self.offset += 1;
-        crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof).into()
-    }
-
-    // The `N` argument bytes that follow the prefix byte. Reading a constant
-    // width keeps every arm a fixed-size load.
-    #[cfg(feature = "alloc")]
-    #[inline(always)]
-    fn slice_arg<const N: usize>(&mut self) -> Result<[u8; N], Error> {
-        match self.reader.get(1..=N) {
-            Some(bytes) => Ok(bytes.try_into().expect("slice of length N")),
-            None => Err(self.slice_eof_after_prefix()),
-        }
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl Decoder<&[u8]> {
-    /// Returns true when no input and no pushed-back header remain.
-    #[inline]
-    pub(crate) fn is_exhausted(&self) -> bool {
-        self.pushback.is_none() && self.reader.is_empty()
-    }
-
-    /// Pulls a plain positive or negative integer from a byte slice.
-    #[inline]
-    pub(crate) fn integer_slice(&mut self) -> Option<Result<(bool, u64), Error>> {
-        if self.pushback.is_some() {
-            return None;
-        }
-
-        let start = self.offset;
-        let first = *self.reader.first()?;
-        let major = first >> 5;
-        if major > 1 {
-            return None;
-        }
-
-        self.mark = start;
-
-        let parsed = match first & 0b00011111 {
-            x @ 0..=23 => Ok((u64::from(x), 1)),
-            24 => self.slice_arg::<1>().map(|b| (u64::from(b[0]), 2)),
-            25 => self
-                .slice_arg::<2>()
-                .map(|b| (u64::from(u16::from_be_bytes(b)), 3)),
-            26 => self
-                .slice_arg::<4>()
-                .map(|b| (u64::from(u32::from_be_bytes(b)), 5)),
-            27 => self.slice_arg::<8>().map(|b| (u64::from_be_bytes(b), 9)),
-            _ => Err(Error::Syntax(start)),
-        };
-        let (value, raw_len) = match parsed {
-            Ok(parsed) => parsed,
-            Err(err) => return Some(Err(err)),
-        };
-
-        self.reader = &self.reader[raw_len as usize..];
-        self.offset += raw_len as usize;
-        Some(Ok((major == 1, value)))
-    }
-
-    /// Pulls a plain boolean from a byte slice.
-    #[inline]
-    pub(crate) fn bool_slice(&mut self) -> Option<bool> {
-        if self.pushback.is_some() {
-            return None;
-        }
-
-        let value = match *self.reader.first()? {
-            0xf4 => false,
-            0xf5 => true,
-            _ => return None,
-        };
-
-        self.mark = self.offset;
-        self.reader = &self.reader[1..];
-        self.offset += 1;
-        Some(value)
-    }
-
-    /// Pulls a plain floating-point number from a byte slice.
-    pub(crate) fn float_slice(&mut self) -> Option<Result<f64, Error>> {
-        if self.pushback.is_some() {
-            return None;
-        }
-
-        let start = self.offset;
-        let first = *self.reader.first()?;
-        let parsed = match first {
-            0xf9 => self
-                .slice_arg::<2>()
-                .map(|b| (f16_to_f64(u16::from_be_bytes(b)), 3)),
-            0xfa => self
-                .slice_arg::<4>()
-                .map(|b| (f32_to_f64(u32::from_be_bytes(b)), 5)),
-            0xfb => self
-                .slice_arg::<8>()
-                .map(|b| (f64::from_bits(u64::from_be_bytes(b)), 9)),
-            _ => return None,
-        };
-        let (value, raw_len) = match parsed {
-            Ok(parsed) => parsed,
-            Err(err) => return Some(Err(err)),
-        };
-
-        self.mark = start;
-        self.reader = &self.reader[raw_len..];
-        self.offset += raw_len;
-        Some(Ok(value))
-    }
-}
-
-impl<'de> Decoder<&'de [u8]> {
-    #[inline]
-    pub(crate) fn skip_scalars(&mut self, max: usize) -> usize {
-        debug_assert!(self.pushback.is_none());
-        let (count, len) = scalar_prefix(self.reader, max);
-        self.reader = &self.reader[len..];
-        self.offset += len;
-        count
-    }
-
-    /// Pulls a header from a byte slice without going through `Read`.
-    #[inline]
-    pub(crate) fn pull_slice(&mut self) -> Result<Header, Error> {
-        if let Some((header, end)) = self.pushback.take() {
-            self.mark = self.offset;
-            self.offset = end;
-            return Ok(header);
-        }
-
-        let start = self.offset;
-        self.mark = start;
-
-        let Some(&first) = self.reader.first() else {
-            return Err(crate::io::Error::from(crate::io::ErrorKind::UnexpectedEof).into());
-        };
-
-        // Text field names dominate ordinary record maps. Their short
-        // headers need neither a width dispatch nor a separate argument.
-        if (0x60..=0x77).contains(&first) {
-            self.reader = &self.reader[1..];
-            self.offset += 1;
-            return Ok(Header::Text(Some(usize::from(first - 0x60))));
-        }
-        let (arg, len) = header_arg(first, start, |n| {
-            self.reader
-                .get(1..=n)
-                .ok_or_else(|| self.slice_eof_after_prefix())
-        })?;
-        self.reader = &self.reader[len..];
-        self.offset += len;
-        decode_header(first, arg, start)
-    }
-
-    /// Borrows exactly `len` body bytes from the underlying slice.
-    ///
-    /// This is only valid immediately after pulling a definite-length bytes
-    /// or text header. Generic readers still go through [`read_exact`];
-    /// slice deserialization uses this to hand serde borrowed strings and
-    /// byte strings without copying.
-    #[inline]
-    pub(crate) fn borrow_body(&mut self, len: usize) -> Result<&'de [u8], crate::io::Error> {
-        debug_assert!(self.pushback.is_none());
-        if self.reader.len() < len {
-            return Err(crate::io::ErrorKind::UnexpectedEof.into());
-        }
-
-        let (head, tail) = self.reader.split_at(len);
-        self.reader = tail;
-        self.offset += len;
-        Ok(head)
     }
 }
 

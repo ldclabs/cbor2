@@ -7,9 +7,10 @@ then gives the correct `cbor2` shape and the mistake to avoid.
 
 | Intent | Correct call |
 | --- | --- |
-| Serialize to bytes | `cbor2::to_vec(&value)` |
+| Serialize to bytes | `cbor2::to_vec(&value)` (`to_vec_into(&value, &mut buf)` to reuse a `Vec<u8>`) |
 | Serialize to a writer | `cbor2::to_writer(&value, writer)` |
 | Deserialize from bytes | `cbor2::from_slice::<T>(bytes)` |
+| Borrow `&str`/`&[u8]` from a `Value` | `T::deserialize(&value)` |
 | Deserialize from `Read` | `cbor2::from_reader::<T, _>(reader)` |
 | Validate exactly one item | `cbor2::validate_slice(bytes)` (`validate(reader)` for readers) |
 | Read adjacent CBOR items | `cbor2::de::Deserializer::from_slice(bytes).into_iter()` (`from_reader` for readers) |
@@ -18,9 +19,9 @@ then gives the correct `cbor2` shape and the mistake to avoid.
 | Work with unknown data | `cbor2::Value` or `cbor2::cbor!` |
 | Preserve CBOR simple values | `cbor2::Simple` or `Value::Simple` |
 | Render CBOR as CDN text | `cbor2::to_cdn(bytes)` / `to_cdn_pretty(bytes)` |
-| Encode Concise Diagnostic Notation | `cbor2::cdn_to_vec(cdn)` |
-| Deserialize Concise Diagnostic Notation | `cbor2::from_cdn::<T>(cdn)` |
-| Produce deterministic bytes | `cbor2::to_canonical_vec(&value)` |
+| Encode Concise Diagnostic Notation | `cbor2::cdn_to_vec(cdn)` (feature `cdn-parse`) |
+| Deserialize Concise Diagnostic Notation | `cbor2::from_cdn::<T>(cdn)` (feature `cdn-parse`) |
+| Produce deterministic bytes | `cbor2::to_canonical_vec(&value)` (`to_canonical_vec_into` to reuse a `Vec<u8>`) |
 | Pretty-print integer-keyed maps with names | `cbor2::to_cdn_pretty_with_key_comments(bytes, T::KEYS)` |
 | Read/write one typed value async | `cbor2::async_io::read_value` / `write_value` |
 | Read from an untrusted async stream | `cbor2::async_io::read_value_with_limit` / `read_item_with_limit` |
@@ -68,7 +69,8 @@ assert!(cbor2::validate_slice(&stream).is_err());
 
 ## Encode CDN Fixtures
 
-Use `cdn_to_vec` when a test vector is clearer as Concise Diagnostic
+Enable `features = ["cdn-parse"]` (or `"cdn"` when `hash`/`cri` extensions are
+needed) and use `cdn_to_vec` when a test vector is clearer as Concise Diagnostic
 Notation than as JSON. CDN can express integer map keys, byte strings, tags,
 simple values, comments, encoding indicators and application extensions
 directly. Use `bytes` to reinterpret text as byte strings, `same` to assert

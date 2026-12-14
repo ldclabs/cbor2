@@ -12,6 +12,41 @@ pub(crate) const NAME: &str = "@@RAW@@";
 
 pub(crate) const BORROWED_NAME: &str = "@@RAW_BORROWED@@";
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    static RAW_HANDOFF: core::cell::Cell<Option<Vec<u8>>> = const { core::cell::Cell::new(None) };
+}
+
+// Hands an already-validated CBOR item from cbor2's own deserializers to
+// `RawValue`'s visitor without running a second `validate_slice` pass.
+// External deserializers cannot forge this slot because `RAW_HANDOFF` is
+// module-private and cleared across nested `RawValue::deserialize` entries.
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn visit_validated<'de, V: de::Visitor<'de>, E: de::Error>(
+    visitor: V,
+    bytes: Vec<u8>,
+) -> Result<V::Value, E> {
+    struct Guard(Option<Vec<u8>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RAW_HANDOFF.with(|slot| slot.set(self.0.take()));
+        }
+    }
+    let prev = RAW_HANDOFF.with(|slot| slot.replace(Some(bytes)));
+    let _guard = Guard(prev);
+    visitor.visit_unit()
+}
+
+#[cfg(not(feature = "std"))]
+#[inline]
+pub(crate) fn visit_validated<'de, V: de::Visitor<'de>, E: de::Error>(
+    visitor: V,
+    bytes: Vec<u8>,
+) -> Result<V::Value, E> {
+    visitor.visit_byte_buf(bytes)
+}
+
 // Only used internally with the borrowing cbor2 source. Its capture path
 // validates structure and UTF-8 before handing out the exact source range.
 pub(crate) struct RawSlice<'a>(pub(crate) &'a [u8]);
@@ -225,10 +260,7 @@ impl TryFrom<crate::Value> for RawValue {
 impl core::fmt::Display for RawValue {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         // The invariant guarantees a valid item, which always renders.
-        match crate::diagnostic(&self.0[..]) {
-            Ok(diag) => f.write_str(&diag),
-            Err(..) => Err(core::fmt::Error),
-        }
+        crate::diag::write_raw(f, &self.0)
     }
 }
 
@@ -253,6 +285,15 @@ impl<'de> de::Deserialize<'de> for RawValue {
 
             fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 write!(f, "a valid CBOR item")
+            }
+
+            #[cfg(feature = "std")]
+            #[inline]
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                match RAW_HANDOFF.with(|slot| slot.take()) {
+                    Some(bytes) => Ok(RawValue(bytes)),
+                    None => Err(de::Error::invalid_type(de::Unexpected::Unit, &self)),
+                }
             }
 
             #[inline]
@@ -283,6 +324,17 @@ impl<'de> de::Deserialize<'de> for RawValue {
                 RawValue::new(bytes).map_err(de::Error::custom)
             }
         }
+
+        #[cfg(feature = "std")]
+        struct ClearScope(Option<Vec<u8>>);
+        #[cfg(feature = "std")]
+        impl Drop for ClearScope {
+            fn drop(&mut self) {
+                RAW_HANDOFF.with(|slot| slot.set(self.0.take()));
+            }
+        }
+        #[cfg(feature = "std")]
+        let _scope = ClearScope(RAW_HANDOFF.with(|slot| slot.take()));
 
         deserializer.deserialize_newtype_struct(NAME, Visitor)
     }
@@ -393,45 +445,22 @@ mod tests {
         );
         assert!(!bytes_serializer().is_human_readable());
 
-        assert!(bytes_serializer().serialize_bool(true).is_err());
-        assert!(bytes_serializer().serialize_i8(1).is_err());
-        assert!(bytes_serializer().serialize_i16(1).is_err());
-        assert!(bytes_serializer().serialize_i32(1).is_err());
-        assert!(bytes_serializer().serialize_i64(1).is_err());
-        assert!(bytes_serializer().serialize_i128(1).is_err());
-        assert!(bytes_serializer().serialize_u8(1).is_err());
-        assert!(bytes_serializer().serialize_u16(1).is_err());
-        assert!(bytes_serializer().serialize_u32(1).is_err());
-        assert!(bytes_serializer().serialize_u64(1).is_err());
-        assert!(bytes_serializer().serialize_u128(1).is_err());
-        assert!(bytes_serializer().serialize_f32(1.0).is_err());
-        assert!(bytes_serializer().serialize_f64(1.0).is_err());
-        assert!(bytes_serializer().serialize_char('a').is_err());
-        assert!(bytes_serializer().serialize_str("a").is_err());
-        assert!(bytes_serializer().serialize_none().is_err());
-        assert!(bytes_serializer().serialize_some(&1u8).is_err());
-        assert!(bytes_serializer().serialize_unit().is_err());
-        assert!(bytes_serializer().serialize_unit_struct("x").is_err());
-        assert!(bytes_serializer()
-            .serialize_unit_variant("x", 0, "y")
-            .is_err());
-        assert!(bytes_serializer()
-            .serialize_newtype_struct("x", &1u8)
-            .is_err());
-        assert!(bytes_serializer()
-            .serialize_newtype_variant("x", 0, "y", &1u8)
-            .is_err());
-        assert!(bytes_serializer().serialize_seq(None).is_err());
-        assert!(bytes_serializer().serialize_tuple(0).is_err());
-        assert!(bytes_serializer().serialize_tuple_struct("x", 0).is_err());
-        assert!(bytes_serializer()
-            .serialize_tuple_variant("x", 0, "y", 0)
-            .is_err());
-        assert!(bytes_serializer().serialize_map(None).is_err());
-        assert!(bytes_serializer().serialize_struct("x", 0).is_err());
-        assert!(bytes_serializer()
-            .serialize_struct_variant("x", 0, "y", 0)
-            .is_err());
+        macro_rules! rejects {
+            ($($call:ident($($arg:expr),*)),+ $(,)?) => {
+                $(assert!(bytes_serializer().$call($($arg),*).is_err());)+
+            };
+        }
+        rejects! {
+            serialize_bool(true), serialize_char('a'), serialize_str("a"),
+            serialize_i8(1), serialize_i16(1), serialize_i32(1), serialize_i64(1), serialize_i128(1),
+            serialize_u8(1), serialize_u16(1), serialize_u32(1), serialize_u64(1), serialize_u128(1),
+            serialize_f32(1.0), serialize_f64(1.0),
+            serialize_none(), serialize_some(&1u8), serialize_unit(), serialize_unit_struct("x"),
+            serialize_unit_variant("x", 0, "y"), serialize_newtype_struct("x", &1u8),
+            serialize_newtype_variant("x", 0, "y", &1u8), serialize_seq(None), serialize_tuple(0),
+            serialize_tuple_struct("x", 0), serialize_tuple_variant("x", 0, "y", 0),
+            serialize_map(None), serialize_struct("x", 0), serialize_struct_variant("x", 0, "y", 0),
+        }
     }
 
     // Something that is not a `RawValue` hiding behind the raw marker

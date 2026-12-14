@@ -20,8 +20,18 @@ use super::float::float_atom;
 #[cfg(feature = "cdn-hash")]
 use super::hash::{hash_args, hash_atom};
 use super::ip::ip_atom;
-use super::number::{is_app_byte_any, is_tag_uint, parse_hex_float, parse_integer, strip_sign};
+use super::number::{is_app_byte_any, parse_hex_float, parse_integer, strip_sign};
 use super::types::{Arg, Atom, Indicator};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NumKind {
+    DecInt,
+    DecFloat,
+    HexInt,
+    HexFloat,
+    OctInt,
+    BinInt,
+}
 
 pub(super) fn item_to_vec(input: &str) -> Result<Vec<u8>, Error> {
     normalized(input, |input| {
@@ -440,25 +450,41 @@ impl<'a> Parser<'a> {
         out.push(0);
         loop {
             let b = self.peek_byte().ok_or_else(|| self.syntax())?;
-            let atom = if matches!(b, b'h' | b'b') {
+            if matches!(b, b'h' | b'b') {
                 let prefix = self.app_prefix()?;
                 if !matches!(prefix, "h" | "b64") {
                     return Err(self.syntax());
                 }
-                self.prefixed(prefix, depth - 1)?
+                if matches!(self.peek_byte(), Some(b'\'' | b'`')) {
+                    if out[header] != 0 && out[header] != 0x5f {
+                        return Err(self.semantic("stream string chunks must have one type"));
+                    }
+                    out[header] = 0x5f;
+                    self.emit_base_literal(prefix, out, false)?;
+                } else {
+                    let atom = self.prefixed(prefix, depth - 1)?;
+                    if !matches!(atom, Atom::Bytes(_)) {
+                        return Err(self.semantic("stream string chunks must be strings"));
+                    }
+                    if out[header] != 0 && out[header] != 0x5f {
+                        return Err(self.semantic("stream string chunks must have one type"));
+                    }
+                    out[header] = 0x5f;
+                    self.emit_atom(out, atom, Indicator::None)?;
+                }
             } else {
-                self.string_atom(b, depth - 1)?
-            };
-            let indefinite_header = match atom {
-                Atom::Bytes(_) => 0x5f,
-                Atom::Text(_) => 0x7f,
-                _ => return Err(self.semantic("stream string chunks must be strings")),
-            };
-            if out[header] != 0 && out[header] != indefinite_header {
-                return Err(self.semantic("stream string chunks must have one type"));
+                let atom = self.string_atom(b, depth - 1)?;
+                let indefinite_header = match atom {
+                    Atom::Bytes(_) => 0x5f,
+                    Atom::Text(_) => 0x7f,
+                    _ => return Err(self.semantic("stream string chunks must be strings")),
+                };
+                if out[header] != 0 && out[header] != indefinite_header {
+                    return Err(self.semantic("stream string chunks must have one type"));
+                }
+                out[header] = indefinite_header;
+                self.emit_atom(out, atom, Indicator::None)?;
             }
-            out[header] = indefinite_header;
-            self.emit_atom(out, atom, Indicator::None)?;
             if self.list_end(Some(")"))? {
                 break;
             }
@@ -499,46 +525,7 @@ impl<'a> Parser<'a> {
 
         let prefix = self.app_prefix()?;
         if matches!(prefix, "h" | "b64") && matches!(self.peek_byte(), Some(b'\'' | b'`')) {
-            let argument_offset = self.pos;
-            let content = if self.peek_byte() == Some(b'\'') {
-                self.quoted_string_cow(b'\'')?
-            } else {
-                Cow::Borrowed(self.raw_string_str()?)
-            };
-            let spec = self.parse_spec();
-            let guess = if prefix == "h" {
-                content.len() / 2
-            } else {
-                content.len() * 3 / 4
-            };
-            let reserved = if spec == Indicator::Indefinite {
-                0
-            } else if guess <= 23 {
-                1
-            } else if guess <= u8::MAX as usize {
-                2
-            } else if guess <= u16::MAX as usize {
-                3
-            } else {
-                5
-            };
-            let header_pos = out.len();
-            out.resize(header_pos + reserved, 0);
-            let body_start = out.len();
-            if prefix == "h" {
-                hex_content_into(&content, out, argument_offset)?;
-            } else {
-                base64_content_into(&content, out, argument_offset)?;
-            }
-            let body_len = out.len() - body_start;
-            if spec == Indicator::Indefinite {
-                if body_len != 0 {
-                    return Err(self.semantic("only empty byte strings can use the `_` indicator"));
-                }
-                out.extend_from_slice(&[0x5f, 0xff]);
-                return Ok(());
-            }
-            return self.patch_header(out, header_pos, reserved, 2, body_len as u64, spec);
+            return self.emit_base_literal(prefix, out, true);
         }
 
         let atom = self.prefixed(prefix, depth)?;
@@ -546,31 +533,60 @@ impl<'a> Parser<'a> {
         self.emit_atom(out, atom, spec)
     }
 
+    fn emit_base_literal(
+        &mut self,
+        prefix: &str,
+        out: &mut Vec<u8>,
+        allow_spec: bool,
+    ) -> Result<(), Error> {
+        let argument_offset = self.pos;
+        let content = if self.peek_byte() == Some(b'\'') {
+            self.quoted_string_cow(b'\'')?
+        } else {
+            Cow::Borrowed(self.raw_string_str()?)
+        };
+        let spec = if allow_spec {
+            self.parse_spec()
+        } else {
+            Indicator::None
+        };
+        let guess = if prefix == "h" {
+            content.len() / 2
+        } else {
+            content.len() * 3 / 4
+        };
+        let reserved = if spec == Indicator::Indefinite {
+            0
+        } else if guess <= 23 {
+            1
+        } else if guess <= u8::MAX as usize {
+            2
+        } else if guess <= u16::MAX as usize {
+            3
+        } else {
+            5
+        };
+        let header_pos = out.len();
+        out.resize(header_pos + reserved, 0);
+        let body_start = out.len();
+        if prefix == "h" {
+            hex_content_into(&content, out, argument_offset)?;
+        } else {
+            base64_content_into(&content, out, argument_offset)?;
+        }
+        let body_len = out.len() - body_start;
+        if spec == Indicator::Indefinite {
+            if body_len != 0 {
+                return Err(self.semantic("only empty byte strings can use the `_` indicator"));
+            }
+            out.extend_from_slice(&[0x5f, 0xff]);
+            return Ok(());
+        }
+        self.patch_header(out, header_pos, reserved, 2, body_len as u64, spec)
+    }
+
     fn prefixed(&mut self, prefix: &str, depth: usize) -> Result<Atom, Error> {
         let argument_offset = self.pos;
-        if matches!(prefix, "h" | "b64") {
-            match self.peek_byte() {
-                Some(b'\'') => {
-                    let content = self.quoted_string_cow(b'\'')?;
-                    let result = if prefix == "h" {
-                        hex_content(&content, argument_offset)
-                    } else {
-                        base64_content(&content, argument_offset)
-                    };
-                    return result.map(Atom::Bytes);
-                }
-                Some(b'`') => {
-                    let content = self.raw_string_str()?;
-                    let result = if prefix == "h" {
-                        hex_content(content, argument_offset)
-                    } else {
-                        base64_content(content, argument_offset)
-                    };
-                    return result.map(Atom::Bytes);
-                }
-                _ => {}
-            }
-        }
         let args = match self.peek_byte() {
             Some(b'<') => self.sequence_args(depth)?,
             Some(b'\'') => alloc::vec![Arg::Text(self.quoted_string_cow(b'\'')?.into_owned())],
@@ -690,10 +706,10 @@ impl<'a> Parser<'a> {
         }
 
         let start = self.pos;
-        let lex = self.number_lexeme()?;
+        let (lex, kind) = self.number_lexeme()?;
         let spec = self.parse_spec();
 
-        if self.peek_byte() == Some(b'(') && is_tag_uint(lex) {
+        if !negative && kind == NumKind::DecInt && self.peek_byte() == Some(b'(') {
             self.pos += 1;
             let tag_number = lex
                 .parse::<u64>()
@@ -706,11 +722,11 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
 
-        let atom = self.parse_number_atom(lex, start)?;
+        let atom = self.parse_number_atom(lex, kind, start)?;
         self.emit_atom(out, atom, spec)
     }
 
-    fn number_lexeme(&mut self) -> Result<&'a str, Error> {
+    fn number_lexeme(&mut self) -> Result<(&'a str, NumKind), Error> {
         let start = self.pos;
         self.eat("-");
 
@@ -730,7 +746,7 @@ impl<'a> Parser<'a> {
             if digits_before + digits_after == 0 {
                 return Err(self.syntax());
             }
-            if matches!(self.peek(), Some('p' | 'P')) {
+            let kind = if matches!(self.peek(), Some('p' | 'P')) {
                 self.bump();
                 if matches!(self.peek(), Some('+' | '-')) {
                     self.bump();
@@ -742,10 +758,13 @@ impl<'a> Parser<'a> {
                 if self.pos == exp_start {
                     return Err(self.syntax());
                 }
+                NumKind::HexFloat
             } else if digits_after > 0 {
                 return Err(self.syntax());
-            }
-            return Ok(&self.input[start..self.pos]);
+            } else {
+                NumKind::HexInt
+            };
+            return Ok((&self.input[start..self.pos], kind));
         }
 
         if self.eat("0o") || self.eat("0O") {
@@ -756,7 +775,7 @@ impl<'a> Parser<'a> {
             if self.pos == digit_start {
                 return Err(self.syntax());
             }
-            return Ok(&self.input[start..self.pos]);
+            return Ok((&self.input[start..self.pos], NumKind::OctInt));
         }
 
         if self.eat("0b") || self.eat("0B") {
@@ -767,7 +786,7 @@ impl<'a> Parser<'a> {
             if self.pos == digit_start {
                 return Err(self.syntax());
             }
-            return Ok(&self.input[start..self.pos]);
+            return Ok((&self.input[start..self.pos], NumKind::BinInt));
         }
 
         let integer_start = self.pos;
@@ -778,7 +797,9 @@ impl<'a> Parser<'a> {
         if integer.len() > 1 && integer.starts_with('0') {
             return Err(Error::Syntax(integer_start + 1));
         }
+        let mut is_float = false;
         if self.eat(".") {
+            is_float = true;
             let frac_start = self.pos;
             while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
                 self.bump();
@@ -791,6 +812,7 @@ impl<'a> Parser<'a> {
         }
 
         if matches!(self.peek(), Some('e' | 'E')) {
+            is_float = true;
             self.bump();
             if matches!(self.peek(), Some('+' | '-')) {
                 self.bump();
@@ -804,49 +826,37 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok(&self.input[start..self.pos])
+        let kind = if is_float {
+            NumKind::DecFloat
+        } else {
+            NumKind::DecInt
+        };
+        Ok((&self.input[start..self.pos], kind))
     }
 
-    fn parse_number_atom(&self, lex: &str, offset: usize) -> Result<Atom, Error> {
+    fn parse_number_atom(&self, lex: &str, kind: NumKind, offset: usize) -> Result<Atom, Error> {
         let (negative, digits) = strip_sign(lex);
-        if let Some(digits) = digits
-            .strip_prefix("0x")
-            .or_else(|| digits.strip_prefix("0X"))
-        {
-            if lex.contains('p') || lex.contains('P') {
-                return Ok(Atom::Float(parse_hex_float(lex, offset)?));
+        match kind {
+            NumKind::HexFloat => Ok(Atom::Float(parse_hex_float(lex, offset)?)),
+            NumKind::HexInt => parse_integer(negative, &digits[2..], 16, offset),
+            NumKind::OctInt => parse_integer(negative, &digits[2..], 8, offset),
+            NumKind::BinInt => parse_integer(negative, &digits[2..], 2, offset),
+            NumKind::DecInt => parse_integer(negative, digits, 10, offset),
+            NumKind::DecFloat => {
+                let value = lex.parse::<f64>().map_err(|_| {
+                    Error::semantic(offset, format!("invalid decimal float `{lex}`"))
+                })?;
+                // Overflowing to infinity would silently change the data;
+                // `Infinity` spells the infinite values explicitly.
+                if value.is_infinite() {
+                    return Err(Error::semantic(
+                        offset,
+                        format!("decimal float `{lex}` overflows the f64 range"),
+                    ));
+                }
+                Ok(Atom::Float(value))
             }
-            return parse_integer(negative, digits, 16, offset);
         }
-        if let Some(digits) = digits
-            .strip_prefix("0o")
-            .or_else(|| digits.strip_prefix("0O"))
-        {
-            return parse_integer(negative, digits, 8, offset);
-        }
-        if let Some(digits) = digits
-            .strip_prefix("0b")
-            .or_else(|| digits.strip_prefix("0B"))
-        {
-            return parse_integer(negative, digits, 2, offset);
-        }
-
-        if lex.contains('.') || lex.contains('e') || lex.contains('E') {
-            let value = lex
-                .parse::<f64>()
-                .map_err(|_| Error::semantic(offset, format!("invalid decimal float `{lex}`")))?;
-            // Overflowing to infinity would silently change the data;
-            // `Infinity` spells the infinite values explicitly.
-            if value.is_infinite() {
-                return Err(Error::semantic(
-                    offset,
-                    format!("decimal float `{lex}` overflows the f64 range"),
-                ));
-            }
-            return Ok(Atom::Float(value));
-        }
-
-        parse_integer(negative, digits, 10, offset)
     }
 
     fn quoted_string_cow(&mut self, quote: u8) -> Result<Cow<'a, str>, Error> {

@@ -122,13 +122,11 @@ adapter uses cbor2's raw-item protocol; other binary serializers are not
 supported. Human-readable formats keep the ordinary serde representation.
 
 With `#[serde(tag = "kind")]` and `#[serde(flatten)]`, the discriminator
-appears once in the CBOR map. On CBOR decode, the discriminator may be omitted
-and its value is ignored rather than matched against the struct name, keeping
-it out of the extension map. Duplicate discriminators and extension keys that
-reuse the name are errors. Human-readable formats such as `serde_json` still
-use serde's ordinary derived impl, where upstream serde ignores
-`#[serde(tag = "...")]` during struct deserialization (passing the field into
-a flattened map or rejecting it under `deny_unknown_fields`).
+appears once in the encoded map. On decode (both CBOR and human-readable
+formats such as `serde_json`), the discriminator may be omitted and its value is
+ignored rather than matched against the struct name, keeping it out of the
+extension map. Duplicate discriminators and extension keys that reuse the name
+are errors.
 
 Flattening an inner struct uses serde's field names; it does not inherit the
 inner type's `Cbor::KEYS`, tag or array shape. Declare registered keys on the

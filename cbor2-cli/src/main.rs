@@ -334,9 +334,12 @@ fn decode(input: Box<dyn Read>, json: bool) -> Result<(), Error> {
             output.borrow_mut().write_all(&text)?;
         }
     } else {
-        for item in cbor2::de::Deserializer::from_reader(input).into_raw_iter() {
-            let text = cbor2::to_cdn_pretty(item?.as_ref())?;
-            writeln!(output.borrow_mut(), "{text}")?;
+        let mut de = cbor2::de::Deserializer::from_reader(input);
+        let mut text = String::new();
+        while de.write_cdn_item(&mut text, true)? {
+            text.push('\n');
+            output.borrow_mut().write_all(text.as_bytes())?;
+            text.clear();
         }
     }
 

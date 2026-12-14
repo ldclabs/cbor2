@@ -193,8 +193,8 @@ fn supports_flattened_map_structs() {
         }
     });
 
-    assert!(out.contains("flatten_serialize"), "{out}");
-    assert!(out.contains("flatten_deserialize"), "{out}");
+    assert!(out.contains("flatten_serialize_fields"), "{out}");
+    assert!(out.contains("flatten_deserializer"), "{out}");
     assert!(
         out.contains(r#"rename = "@@CBOR@@61@@iss=1@@Claims""#),
         "{out}"
@@ -729,12 +729,8 @@ fn flattened_struct_tag_keeps_struct_name_and_scans_following_serde_attrs() {
     });
     assert!(!out.contains(r#"\0kind"#), "{out}");
     assert!(out.contains(r#"rename = "Message""#), "{out}");
-    if cfg!(feature = "runtime-1-2-2") {
-        assert!(out.contains("flatten_deserializer_with_tag"), "{out}");
-    } else if cfg!(feature = "runtime-1-2-0") {
-        assert!(out.contains("flatten_deserializer"), "{out}");
-        assert!(!out.contains("flatten_deserializer_with_tag"), "{out}");
-    }
+    assert!(out.contains("flatten_deserializer"), "{out}");
+    assert!(out.contains("strip_tag_deserializer"), "{out}");
 
     // A malformed #[serde(tag = ...)] value must not abort scanning later
     // attributes in the same #[serde(...)] list.

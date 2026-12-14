@@ -9,15 +9,6 @@ pub(super) fn is_app_byte_any(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-'
 }
 
-pub(super) fn is_tag_uint(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    match bytes {
-        [b'0'] => true,
-        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
-        _ => false,
-    }
-}
-
 pub(super) fn strip_sign(s: &str) -> (bool, &str) {
     if let Some(rest) = s.strip_prefix('-') {
         (true, rest)

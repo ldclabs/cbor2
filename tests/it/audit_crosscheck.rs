@@ -268,10 +268,13 @@ fn crosscheck_decoders_and_encoders_on_generated_items() {
         assert!(same(&value, &from_reader.unwrap()), "{input:x?}");
 
         // Diagnostic notation reads back as the same item.
+        #[cfg(feature = "cdn-parse")]
         if let Ok(text) = diagnostic {
             let bytes = cbor2::cdn_to_vec(&text).unwrap();
             assert!(same(&value, &cbor2::from_slice(&bytes).unwrap()), "{text}");
         }
+        #[cfg(not(feature = "cdn-parse"))]
+        let _ = diagnostic;
 
         // The streaming and dynamic canonical encoders agree in both key
         // orders, and their output is a fixed point.

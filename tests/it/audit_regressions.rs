@@ -1,12 +1,15 @@
-use cbor2::{cdn_to_vec, from_slice, to_canonical_vec, Value};
+#[cfg(feature = "cdn-parse")]
+use cbor2::cdn_to_vec;
+use cbor2::{from_slice, to_canonical_vec, Value};
 
+#[cfg(feature = "cdn-parse")]
 fn cdn(s: &str) -> Vec<u8> {
     cdn_to_vec(s).unwrap()
 }
 
 #[test]
 fn tuple_rejects_unconsumed_array_elements() {
-    let result = from_slice::<((u8,), u8)>(&cdn("[[1, 2], 3]"));
+    let result = from_slice::<((u8,), u8)>(&[0x82, 0x82, 1, 2, 3]);
     assert!(
         result.is_err(),
         "extra inner item was read as outer value: {result:?}"
@@ -21,7 +24,7 @@ fn tuple_rejects_truncated_array() {
 
 #[test]
 fn tuple_consumes_indefinite_break() {
-    let result = from_slice::<((u8,), u8)>(&cdn("[[_ 1], 2]"));
+    let result = from_slice::<((u8,), u8)>(&[0x82, 0x9f, 1, 0xff, 2]);
     assert!(result.is_ok(), "valid nested array failed: {result:?}");
     assert_eq!(result.unwrap(), ((1,), 2));
 }
@@ -36,20 +39,20 @@ fn value_tuple_rejects_unconsumed_elements() {
 #[test]
 fn reader_and_value_paths_enforce_container_completion() {
     type Record = ((u8,), u8);
-    let valid = cdn("[[_ 1], 2]");
+    let valid = [0x82, 0x9f, 1, 0xff, 2];
     assert_eq!(
         cbor2::from_reader::<Record, _>(valid.as_slice()).unwrap(),
         ((1,), 2)
     );
     let valid: Value = from_slice(&valid).unwrap();
     assert_eq!(valid.deserialized::<Record>().unwrap(), ((1,), 2));
-    let extra = cdn("[[1, 2], 3]");
+    let extra = [0x82, 0x82, 1, 2, 3];
     assert!(cbor2::from_reader::<Record, _>(extra.as_slice()).is_err());
     assert!(from_slice::<Value>(&extra)
         .unwrap()
         .deserialized::<Record>()
         .is_err());
-    for bytes in [cdn("h'0102'"), cdn("[_ 1, 2]"), vec![0x82, 1]] {
+    for bytes in [vec![0x42, 1, 2], vec![0x9f, 1, 2, 0xff], vec![0x82, 1]] {
         assert!(cbor2::from_reader::<(u8,), _>(bytes.as_slice()).is_err());
     }
 }
@@ -76,86 +79,95 @@ fn a_visitor_cannot_leave_a_map_value_unread() {
             deserializer.deserialize_map(Visitor)
         }
     }
-    for text in ["{1: 2}", "{_ 1: 2}"] {
-        let bytes = cdn(text);
-        assert!(from_slice::<KeyOnly>(&bytes).is_err());
-        assert!(cbor2::from_reader::<KeyOnly, _>(bytes.as_slice()).is_err());
-        assert!(from_slice::<Value>(&bytes)
+    for bytes in [&[0xa1u8, 1, 2][..], &[0xbf, 1, 2, 0xff][..]] {
+        assert!(from_slice::<KeyOnly>(bytes).is_err());
+        assert!(cbor2::from_reader::<KeyOnly, _>(bytes).is_err());
+        assert!(from_slice::<Value>(bytes)
             .unwrap()
             .deserialized::<KeyOnly>()
             .is_err());
     }
 }
 
-#[test]
-fn float_text_sequence_matches_string_shorthand() {
-    assert_eq!(cdn("float<<\"3c00\">>"), cdn("float'3c00'"));
-}
+#[cfg(feature = "cdn-parse")]
+mod cdn_regressions {
+    use super::*;
 
-#[test]
-fn same_string_shorthand_is_implemented() {
-    assert_eq!(cdn("same'abc'"), cdn("same<<\"abc\">>"));
-}
+    #[test]
+    fn float_text_sequence_matches_string_shorthand() {
+        assert_eq!(cdn("float<<\"3c00\">>"), cdn("float'3c00'"));
+    }
 
-#[test]
-fn same_distinguishes_null_from_undefined() {
-    assert!(cdn_to_vec("same<<null, undefined>>").is_err());
-}
+    #[test]
+    fn same_string_shorthand_is_implemented() {
+        assert_eq!(cdn("same'abc'"), cdn("same<<\"abc\">>"));
+    }
 
-#[test]
-fn same_ignores_map_order() {
-    assert!(cdn_to_vec("same<<{1: 2, 3: 4}, {3: 4, 1: 2}>>").is_ok());
-}
+    #[test]
+    fn same_distinguishes_null_from_undefined() {
+        assert!(cdn_to_vec("same<<null, undefined>>").is_err());
+    }
 
-#[test]
-fn same_distinguishes_nan_payloads() {
-    assert!(cdn_to_vec("same<<float'7e01', float'7e02'>>").is_err());
-}
+    #[test]
+    fn same_ignores_map_order() {
+        assert!(cdn_to_vec("same<<{1: 2, 3: 4}, {3: 4, 1: 2}>>").is_ok());
+    }
 
-#[test]
-fn hex_float_scaling_does_not_underflow_early() {
-    let result: f64 = from_slice(&cdn("0x10p-1075")).unwrap();
-    assert_eq!(result.to_bits(), 8, "exact value is 2^-1071");
-}
+    #[test]
+    fn same_distinguishes_nan_payloads() {
+        assert!(cdn_to_vec("same<<float'7e01', float'7e02'>>").is_err());
+    }
 
-#[test]
-fn hex_float_scaling_does_not_overflow_early() {
-    let literal = format!("0x1{}p-1080", "0".repeat(270));
-    let result = cdn_to_vec(&literal);
-    assert!(result.is_ok(), "exact value is 1: {result:?}");
-    let value: f64 = from_slice(&result.unwrap()).unwrap();
-    assert_eq!(value, 1.0);
-}
+    #[test]
+    fn hex_float_scaling_does_not_underflow_early() {
+        let result: f64 = from_slice(&cdn("0x10p-1075")).unwrap();
+        assert_eq!(result.to_bits(), 8, "exact value is 2^-1071");
+    }
 
-#[test]
-fn hex_float_exponent_arithmetic_never_panics() {
-    assert_eq!(cdn("0x1.0p-2147483648"), cdn("0.0"));
-}
+    #[test]
+    fn hex_float_scaling_does_not_overflow_early() {
+        let literal = format!("0x1{}p-1080", "0".repeat(270));
+        let result = cdn_to_vec(&literal);
+        assert!(result.is_ok(), "exact value is 1: {result:?}");
+        let value: f64 = from_slice(&result.unwrap()).unwrap();
+        assert_eq!(value, 1.0);
+    }
 
-#[test]
-fn hex_float_rounds_once_with_sticky_bits() {
-    let result: f64 = from_slice(&cdn("0x1.000000000000080001p0")).unwrap();
-    assert_eq!(result.to_bits(), 0x3ff0_0000_0000_0001);
-}
+    #[test]
+    fn hex_float_exponent_arithmetic_never_panics() {
+        assert_eq!(cdn("0x1.0p-2147483648"), cdn("0.0"));
+    }
 
-#[test]
-fn dt_fraction_matches_decimal_float() {
-    assert_eq!(cdn("dt'1970-01-01T00:00:00.12Z'"), cdn("0.12"));
-}
+    #[test]
+    fn hex_float_rounds_once_with_sticky_bits() {
+        let result: f64 = from_slice(&cdn("0x1.000000000000080001p0")).unwrap();
+        assert_eq!(result.to_bits(), 0x3ff0_0000_0000_0001);
+    }
 
-#[test]
-fn t1_validates_utf8_after_joining_fragments() {
-    assert_eq!(cdn_to_vec("t1<<h'c3', h'a4'>>").ok(), Some(cdn("\"ä\"")));
-}
+    #[test]
+    fn dt_fraction_matches_decimal_float() {
+        assert_eq!(cdn("dt'1970-01-01T00:00:00.12Z'"), cdn("0.12"));
+    }
 
-#[test]
-fn carriage_returns_are_ignored_inside_tokens() {
-    assert_eq!(cdn_to_vec("1\r2").ok(), Some(cdn("12")));
-}
+    #[test]
+    fn t1_validates_utf8_after_joining_fragments() {
+        assert_eq!(cdn_to_vec("t1<<h'c3', h'a4'>>").ok(), Some(cdn("\"ä\"")));
+    }
 
-#[test]
-fn raw_string_rejects_unescaped_control_chars() {
-    assert!(cdn_to_vec("`a\tb`").is_err());
+    #[test]
+    fn carriage_returns_are_ignored_inside_tokens() {
+        assert_eq!(cdn_to_vec("1\r2").ok(), Some(cdn("12")));
+    }
+
+    #[test]
+    fn raw_string_rejects_unescaped_control_chars() {
+        assert!(cdn_to_vec("`a\tb`").is_err());
+    }
+
+    #[test]
+    fn ipv4_rejects_leading_zero_octets() {
+        assert!(cdn_to_vec("ip'127.000.0.1'").is_err());
+    }
 }
 
 #[test]
@@ -175,11 +187,6 @@ fn segmented_utf8_errors_keep_the_body_offset() {
     ));
 }
 
-#[test]
-fn ipv4_rejects_leading_zero_octets() {
-    assert!(cdn_to_vec("ip'127.000.0.1'").is_err());
-}
-
 #[cfg(feature = "cdn")]
 #[test]
 fn cri_accepts_numeric_registered_host() {
@@ -194,7 +201,7 @@ fn raw_canonical_preserves_undefined() {
 
 #[test]
 fn raw_canonical_does_not_conflate_distinct_keys() {
-    let raw = cbor2::RawValue::new(cdn("{undefined: 1, null: 2}")).unwrap();
+    let raw = cbor2::RawValue::new(vec![0xa2, 0xf7, 1, 0xf6, 2]).unwrap();
     assert!(to_canonical_vec(&raw).is_ok());
 }
 
@@ -391,10 +398,18 @@ fn flattened_struct_round_trips_tagged_extension_keys() {
         ]),
     };
     let bytes = cbor2::to_vec(&message).unwrap();
-    assert_eq!(
-        bytes,
-        cdn(r#"{1:1, "x":6, 100("x"):7, 100("id"):8, 100(101(2)):9}"#)
-    );
+    let expected = cbor2::to_vec(&Value::Map(vec![
+        (1.into(), 1.into()),
+        ("x".into(), 6.into()),
+        (Value::Tag(100, Box::new("x".into())), 7.into()),
+        (Value::Tag(100, Box::new("id".into())), 8.into()),
+        (
+            Value::Tag(100, Box::new(Value::Tag(101, Box::new(2.into())))),
+            9.into(),
+        ),
+    ]))
+    .unwrap();
+    assert_eq!(bytes, expected);
     assert_eq!(cbor2::from_slice::<Message>(&bytes).unwrap(), message);
     assert_eq!(
         cbor2::from_reader::<Message, _>(bytes.as_slice()).unwrap(),
@@ -412,7 +427,11 @@ fn flattened_struct_round_trips_tagged_extension_keys() {
         .to_string()
         .contains("conflicts"));
     // A tag around a declared integer key remains transparent.
-    let tagged_field = cdn("{100(1): 1}");
+    let tagged_field = cbor2::to_vec(&Value::Map(vec![(
+        Value::Tag(100, Box::new(1.into())),
+        1.into(),
+    )]))
+    .unwrap();
     assert_eq!(
         cbor2::from_slice::<Message>(&tagged_field).unwrap(),
         Message {
@@ -456,7 +475,7 @@ fn value_unit_newtype_enum_matches_wire() {
     enum E {
         N(()),
     }
-    let raw_result = from_slice::<E>(&cdn("\"N\""));
+    let raw_result = from_slice::<E>(&[0x61, b'N']);
     let value_result = Value::from("N").deserialized::<E>();
     assert_eq!(
         raw_result.is_ok(),
@@ -527,10 +546,13 @@ fn signaling_nan_roundtrips_through_typed_and_value_paths() {
             bits
         );
         let text = cbor2::to_cdn(bytes.as_slice()).unwrap();
+        assert!(!text.is_empty());
+        #[cfg(feature = "cdn-parse")]
         assert_eq!(cdn(&text), bytes);
     }
 }
 
+#[cfg(feature = "cdn-parse")]
 #[test]
 fn same_uses_key_equivalence_without_changing_float_values() {
     assert!(cdn_to_vec("same<<{0.0: 1}, {-0.0: 1}>>").is_ok());
@@ -542,6 +564,8 @@ fn same_uses_key_equivalence_without_changing_float_values() {
 fn diagnostic_preserves_nondefault_nan_value() {
     let bytes = vec![0xf9, 0xfe, 0x00];
     let text = cbor2::to_cdn(bytes.as_slice()).unwrap();
+    assert_eq!(text, "float'fe00'");
+    #[cfg(feature = "cdn-parse")]
     assert_eq!(cdn(&text), bytes, "negative NaN rendered as {text}");
 }
 
@@ -589,6 +613,7 @@ fn value_seq_supports_byte_string_like_wire() {
     assert_eq!(value.deserialized::<Vec<u8>>().ok(), Some(wire));
 }
 
+#[cfg(feature = "cdn-parse")]
 #[test]
 fn hex_float_rounding_boundaries_and_random_exact_values() {
     for (input, bits) in [
@@ -637,6 +662,7 @@ fn hex_float_rounding_boundaries_and_random_exact_values() {
     }
 }
 
+#[cfg(feature = "cdn-parse")]
 #[test]
 fn alternate_large_integer_radices_agree() {
     for n in [129, 257, 1025, 4097] {
@@ -682,6 +708,7 @@ fn nested_key_equality_and_transactional_canonicalization() {
     assert_eq!(cbor2::to_vec(&value).unwrap(), expected);
 }
 
+#[cfg(feature = "cdn-parse")]
 #[test]
 fn cr_offsets_raw_controls_and_indicator_separators() {
     assert_eq!(cdn("tr\rue"), cdn("true"));
@@ -697,6 +724,7 @@ fn cr_offsets_raw_controls_and_indicator_separators() {
     }
 }
 
+#[cfg(feature = "cdn-parse")]
 #[test]
 fn source_limits_precede_cdn_normalization_and_parsing() {
     assert!(cbor2::cdn_to_vec_with_limit("\r\r\r1", 3).is_err());
@@ -726,6 +754,7 @@ fn independently_enabled_cri_extension() {
     );
 }
 
+#[cfg(feature = "cdn-parse")]
 #[test]
 fn cdn_extension_errors_point_to_source_arguments() {
     for (input, expected) in [
@@ -757,6 +786,7 @@ fn cdn_extension_errors_point_to_source_arguments() {
     }
 }
 
+#[cfg(feature = "cdn-parse")]
 #[test]
 fn hex_literals_pair_digits_across_comments_and_reject_dangling_nibbles() {
     assert_eq!(cdn("h'a /comment/ b # next\nc d'"), cdn("h'abcd'"));
@@ -786,7 +816,7 @@ fn flattened_struct_honors_declared_field_aliases_and_deny_unknown_maps() {
         extra: BTreeMap<String, u8>,
     }
 
-    let bytes = cdn(r#"{"issuer": "alice", "ext": 2}"#);
+    let bytes = cbor2::to_vec(&cbor2::cbor!({"issuer": "alice", "ext": 2}).unwrap()).unwrap();
     let expected = Claims {
         iss: "alice".into(),
         extra: [("ext".into(), 2)].into(),
@@ -825,6 +855,7 @@ fn flattened_struct_honors_declared_field_aliases_and_deny_unknown_maps() {
     );
 }
 
+#[cfg(feature = "cdn-parse")]
 #[test]
 fn cdn_base64_rejects_nonzero_trailing_bits() {
     for good in ["b64'AA=='", "b64'AA'", "b64'AAA='", "b64'AAA'"] {
@@ -932,5 +963,116 @@ fn from_slice_borrows_bytes_through_deserialize_any() {
             assert_eq!(slice.as_ptr(), bytes[1..].as_ptr());
         }
         other => panic!("expected borrowed bytes, got {other:?}"),
+    }
+}
+
+#[test]
+fn to_vec_into_and_to_canonical_vec_into_append_and_rollback() {
+    let mut buf = vec![0xaa];
+    cbor2::to_vec_into(&("ok", 7u8), &mut buf).unwrap();
+    assert_eq!(&buf[..1], &[0xaa]);
+    assert_eq!(&buf[1..], cbor2::to_vec(&("ok", 7u8)).unwrap().as_slice());
+
+    let mut canon = vec![0xbb];
+    let map = Value::Map(vec![("z".into(), 1.into()), ("a".into(), 2.into())]);
+    cbor2::to_canonical_vec_into(&map, &mut canon).unwrap();
+    assert_eq!(&canon[..1], &[0xbb]);
+    assert_eq!(
+        &canon[1..],
+        cbor2::to_canonical_vec(&map).unwrap().as_slice()
+    );
+
+    let dup = Value::Map(vec![(1.into(), 2.into()), (1.into(), 3.into())]);
+    let saved_len = canon.len();
+    assert!(cbor2::to_canonical_vec_into(&dup, &mut canon).is_err());
+    assert_eq!(canon.len(), saved_len);
+}
+
+#[test]
+fn value_ref_deserializer_borrows_text_and_bytes_zero_copy() {
+    use serde::Deserialize as _;
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct BorrowedView<'a> {
+        #[serde(borrow)]
+        label: &'a str,
+        #[serde(borrow, with = "serde_bytes")]
+        data: &'a [u8],
+    }
+
+    let value = Value::Map(vec![
+        ("label".into(), Value::Text("hello".into())),
+        ("data".into(), Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef])),
+    ]);
+    let view = BorrowedView::deserialize(&value).unwrap();
+    assert_eq!(view.label, "hello");
+    assert_eq!(view.data, &[0xde, 0xad, 0xbe, 0xef]);
+    let Value::Map(entries) = &value else {
+        unreachable!()
+    };
+    assert_eq!(
+        view.label.as_ptr(),
+        entries[0].1.as_text().unwrap().as_ptr()
+    );
+    assert_eq!(
+        view.data.as_ptr(),
+        entries[1].1.as_bytes().unwrap().as_ptr()
+    );
+}
+
+#[test]
+fn value_float_serialization_preserves_signaling_nan_bits() {
+    // An f32 signaling NaN widened bitwise into f64 must stay signaling when
+    // Value::Float serializes it back to CBOR.
+    let f32_snan_bits = 0x7f80_0001u32;
+    let bytes = cbor2::to_vec(&f32::from_bits(f32_snan_bits)).unwrap();
+    let val: Value = from_slice(&bytes).unwrap();
+    assert_eq!(cbor2::to_vec(&val).unwrap(), bytes);
+}
+
+#[test]
+fn value_deserialized_bounds_padded_primitive_bignums() {
+    let mut ok_payload = vec![0u8; 4095];
+    ok_payload.push(42);
+    let ok = Value::Tag(2, Box::new(Value::Bytes(ok_payload)));
+    assert_eq!(ok.deserialized::<u64>().unwrap(), 42);
+
+    let mut too_big = vec![0u8; 4096];
+    too_big.push(42);
+    let bad = Value::Tag(2, Box::new(Value::Bytes(too_big)));
+    assert!(bad.deserialized::<u64>().is_err());
+}
+
+#[test]
+fn external_deserializer_cannot_forge_raw_value_with_unit() {
+    use serde::Deserialize as _;
+
+    let unit_de = serde::de::value::UnitDeserializer::<serde::de::value::Error>::new();
+    assert!(cbor2::RawValue::deserialize(unit_de).is_err());
+}
+
+#[test]
+fn write_cdn_item_streams_cbor_sequences_in_one_pass() {
+    let mut seq = Vec::new();
+    cbor2::to_vec_into(&1u8, &mut seq).unwrap();
+    cbor2::to_vec_into(&vec!["a", "b"], &mut seq).unwrap();
+
+    for pretty in [false, true] {
+        let mut from_slice_items = Vec::new();
+        let mut slice_de = cbor2::de::Deserializer::from_slice(&seq);
+        let mut buf = String::new();
+        while slice_de.write_cdn_item(&mut buf, pretty).unwrap() {
+            from_slice_items.push(std::mem::take(&mut buf));
+        }
+
+        let mut from_reader_items = Vec::new();
+        let mut reader_de = cbor2::de::Deserializer::from_reader(&seq[..]);
+        while reader_de.write_cdn_item(&mut buf, pretty).unwrap() {
+            from_reader_items.push(std::mem::take(&mut buf));
+        }
+
+        assert_eq!(from_slice_items, from_reader_items);
+        assert_eq!(from_slice_items.len(), 2);
+        assert_eq!(from_slice_items[0], "1");
     }
 }
