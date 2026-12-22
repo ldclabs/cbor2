@@ -100,8 +100,10 @@ fn chars() {
     assert!(de::<char>("626162").is_err());
     assert!(de::<char>("7f61616162ff").is_err());
     assert!(de::<char>("60").is_err());
-    // Invalid UTF-8 inside a short text item is a syntax error.
-    assert!(matches!(de::<char>("62fffe"), Err(Error::Syntax(0))));
+    // Invalid UTF-8 inside a short text item is a syntax error at the body,
+    // exactly where a string reports it.
+    assert!(matches!(de::<char>("62fffe"), Err(Error::Syntax(1))));
+    assert!(matches!(de::<String>("62fffe"), Err(Error::Syntax(1))));
     // A text item longer than four bytes cannot be a char.
     assert!(de::<char>("6568656c6c6f").is_err());
 
@@ -114,7 +116,10 @@ fn chars() {
         assert!(matches!(reader, Error::Semantic(..)), "{hex}: {reader:?}");
         assert_eq!(slice.to_string(), reader.to_string(), "{hex}");
     }
-    assert!(matches!(reader("62fffe"), Err(Error::Syntax(0))));
+    assert!(matches!(reader("62fffe"), Err(Error::Syntax(1))));
+    // Tags in front of the text move the body along.
+    assert!(matches!(de::<char>("c162fffe"), Err(Error::Syntax(2))));
+    assert!(matches!(reader("c162fffe"), Err(Error::Syntax(2))));
 }
 
 #[test]
@@ -277,8 +282,21 @@ fn identifiers() {
     assert_eq!(de::<F>("a15f4161ff01").unwrap(), F { a: 1 });
     // ...or behind a tag.
     assert_eq!(de::<F>("a1c1616101").unwrap(), F { a: 1 });
-    // Invalid UTF-8 in a field name is a syntax error.
-    assert!(matches!(de::<F>("a162fffe01"), Err(Error::Syntax(1))));
+    // Invalid UTF-8 in a field name is a syntax error at the name's body,
+    // for short names and for those with a wider header.
+    let long = format!("a17818{}01", "ff".repeat(24));
+    for (hex, offset) in [("a162fffe01", 2), (long.as_str(), 3)] {
+        let bytes = hex::decode(hex).unwrap();
+        for result in [
+            cbor2::from_slice::<F>(&bytes),
+            cbor2::from_reader(&bytes[..]),
+        ] {
+            assert!(
+                matches!(result, Err(Error::Syntax(at)) if at == offset),
+                "{hex}: {result:?}"
+            );
+        }
+    }
     // Integer keys name fields through their decimal form (COSE-style);
     // an unmatched one is simply an unknown field.
     let msg = de::<F>("a10102").unwrap_err().to_string();

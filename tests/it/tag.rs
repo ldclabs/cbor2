@@ -307,10 +307,12 @@ mod synthetic {
             assert!(msg.contains(expected), "{variant}: {msg}");
         }
 
-        // The variant name arrives as a bool: the String seed inside
-        // Value's enum visitor fails.
-        let bad_name = enum_de(Variant::NotAnIdentifier, Vec::<u64>::new());
-        assert!(Value::deserialize(bad_name).is_err());
+        // Only names select a protocol. An index would be ambiguous: the tag
+        // and simple protocols number their variants independently.
+        for variant in [Variant::NotAnIdentifier, Variant::Index(1)] {
+            let msg = error(Value::deserialize(enum_de(variant, vec![9u64, 5])));
+            assert!(msg.contains("a CBOR tag or simple value"), "{msg}");
+        }
     }
 }
 

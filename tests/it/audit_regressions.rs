@@ -1019,6 +1019,39 @@ fn to_vec_into_and_to_canonical_vec_into_append_and_rollback() {
     let saved_len = canon.len();
     assert!(cbor2::to_canonical_vec_into(&dup, &mut canon).is_err());
     assert_eq!(canon.len(), saved_len);
+
+    // A mutably borrowed cell fails to serialize after its siblings have
+    // already been written, whether or not they made the buffer grow.
+    let cell = std::cell::RefCell::new(1u8);
+    let _guard = cell.borrow_mut();
+    for sibling in ["short", &"x".repeat(10_000)] {
+        let mut buf = vec![0xaa, 0xbb];
+        assert!(cbor2::to_vec_into(&(sibling, &cell), &mut buf).is_err());
+        assert_eq!(buf, [0xaa, 0xbb]);
+        // The buffer stays usable for the next item.
+        cbor2::to_vec_into(&7u8, &mut buf).unwrap();
+        assert_eq!(buf, [0xaa, 0xbb, 0x07]);
+    }
+}
+
+#[test]
+fn value_floats_keep_their_number_in_text_formats() {
+    // 0.1f32 widened to f64 is not 0.1; printing the narrowed f32 would
+    // silently change it on the way back in.
+    for x in [f64::from(0.1f32), 0.1, 1.5, -0.0, f64::from(f32::MAX)] {
+        let json = serde_json::to_string(&Value::Float(x)).unwrap();
+        assert_eq!(json, serde_json::to_string(&x).unwrap());
+        assert_eq!(json.parse::<f64>().unwrap().to_bits(), x.to_bits());
+    }
+
+    // The CBOR encoding still picks the smallest lossless width.
+    for (x, wire) in [
+        (1.5, "f93e00"),
+        (f64::from(0.1f32), "fa3dcccccd"),
+        (0.1, "fb3fb999999999999a"),
+    ] {
+        assert_eq!(hex::encode(cbor2::to_vec(&Value::Float(x)).unwrap()), wire);
+    }
 }
 
 #[test]

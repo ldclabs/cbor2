@@ -789,6 +789,19 @@ pub struct Deserializer<S> {
 }
 
 /// The default recursion limit for nested CBOR items.
+///
+/// Decoding recurses once per nesting level, so the limit also bounds stack
+/// use. As a rule of thumb on 64-bit targets, allow 1 KiB of stack per level
+/// in release builds and 6 KiB in debug builds: about 256 KiB and 1.5 MiB for
+/// this default. Types with large fields or custom `Deserialize`
+/// implementations can need more.
+///
+/// The default suits ordinary threads. On a smaller stack, such as an
+/// embedded task or a thread with a reduced stack size, pass a lower limit to
+/// `Deserializer::with_recursion_limit` or
+/// `Deserializer::from_slice_with_recursion_limit`. [`validate`] and
+/// [`validate_slice`] always use this default, but need far less stack per
+/// level in release builds (about 48 KiB in total).
 pub const DEFAULT_RECURSION_LIMIT: usize = 256;
 
 #[cfg(feature = "alloc")]
@@ -807,7 +820,8 @@ impl<R: Read> Deserializer<ReaderSource<R>> {
     ///
     /// Inputs nested deeper than the limit fail with
     /// [`Error::RecursionLimitExceeded`]. Set a high limit at your own risk
-    /// of stack exhaustion.
+    /// of stack exhaustion, and a low one for small stacks; see
+    /// [`DEFAULT_RECURSION_LIMIT`] for the stack each level needs.
     pub fn with_recursion_limit(reader: R, limit: usize) -> Self {
         Self {
             source: ReaderSource::new(reader),
@@ -862,7 +876,23 @@ impl<'de> Deserializer<SliceSource<'de>> {
     ///
     /// Named distinctly from the reader's
     /// [`with_recursion_limit`](Deserializer::with_recursion_limit) because a
-    /// `&[u8]` argument satisfies both constructors.
+    /// `&[u8]` argument satisfies both constructors. See
+    /// [`DEFAULT_RECURSION_LIMIT`] for the stack each level needs.
+    ///
+    /// ```rust
+    /// use cbor2::{de, Value};
+    /// use serde::Deserialize;
+    ///
+    /// // [[[[0]]]]: four nested arrays.
+    /// let bytes = [0x81, 0x81, 0x81, 0x81, 0x00];
+    /// let decode = |limit| {
+    ///     let mut de = de::Deserializer::from_slice_with_recursion_limit(&bytes, limit);
+    ///     Value::deserialize(&mut de)
+    /// };
+    ///
+    /// assert!(decode(32).is_ok());
+    /// assert!(matches!(decode(3), Err(de::Error::RecursionLimitExceeded)));
+    /// ```
     pub fn from_slice_with_recursion_limit(slice: &'de [u8], limit: usize) -> Self {
         Self {
             source: SliceSource::new(slice),
@@ -1307,10 +1337,11 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
     }
 
     fn deserialize_char<V: de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
-        self.with_header(false, |me, header, offset| match header {
+        self.with_header(false, |me, header, _| match header {
             // A char is at most four UTF-8 bytes; a reader fills a stack
             // buffer so both sources report errors the same way.
             Header::Text(Some(len)) if len <= 4 => {
+                let offset = me.source.offset();
                 let mut buffer = [0u8; 4];
                 let bytes = match me.source.borrow_body(len) {
                     Some(res) => res?,
@@ -1344,10 +1375,7 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
             return visitor.visit_borrowed_str(text);
         }
         self.with_header(false, |me, header, _| match header {
-            Header::Text(len) => {
-                let offset = me.source.offset();
-                me.visit_str(len, offset, visitor)
-            }
+            Header::Text(len) => me.visit_str(len, visitor),
             header => Err(header.expected("string")),
         })
     }
@@ -1449,8 +1477,8 @@ impl<'de, S: BorrowSource<'de>> de::Deserializer<'de> for &mut Deserializer<S> {
         if let Some(text) = self.source.short_text() {
             return visitor.visit_borrowed_str(text);
         }
-        self.with_header(false, |me, header, offset| match header {
-            Header::Text(len) => me.visit_str(len, offset, visitor),
+        self.with_header(false, |me, header, _| match header {
+            Header::Text(len) => me.visit_str(len, visitor),
             Header::Bytes(len) => me.visit_bytes(len, visitor),
 
             // Integer keys match struct fields through the key table
@@ -1661,7 +1689,6 @@ impl<'de, S: BorrowSource<'de>> Deserializer<S> {
     fn visit_str<V: de::Visitor<'de>>(
         &mut self,
         len: Option<usize>,
-        offset: usize,
         visitor: V,
     ) -> Result<V::Value, Error> {
         let Some(len) = len else {
@@ -1670,6 +1697,7 @@ impl<'de, S: BorrowSource<'de>> Deserializer<S> {
             self.source.text_body(None, &mut buffer)?;
             return visitor.visit_str(&buffer);
         };
+        let offset = self.source.offset();
         if let Some(res) = self.source.borrow_body(len) {
             let s = core::str::from_utf8(res?).map_err(|_| Error::Syntax(offset))?;
             return visitor.visit_borrowed_str(s);

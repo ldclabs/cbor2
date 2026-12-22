@@ -316,8 +316,14 @@ assert_eq!(packet.label, "hi");
 assert_eq!(packet.payload, &[0xde, 0xad]);
 ```
 
+Every owned `String` or byte buffer costs an allocation and a copy, which
+dominates decoding of text-heavy records. When the input outlives the result,
+borrowed fields are the simplest way to decode faster.
+
 Indefinite-length strings are still accepted, but they cannot be borrowed
-because their body is split across segments.
+because their body is split across segments. If the input may contain them,
+use `Cow<'a, str>` with `#[serde(borrow)]`: it borrows when it can and
+allocates only when it must.
 
 ### COSE-style integer map keys, arrays and tags with `#[derive(Cbor)]`
 

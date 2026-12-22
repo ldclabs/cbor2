@@ -173,16 +173,42 @@ impl<'de> de::Visitor<'de> for Visitor {
             }
         }
 
-        let (name, data): (String, _) = acc.variant()?;
-        if name == crate::simple::VALUE {
+        // Match the borrowed name: a String here would cost one allocation
+        // per tag and simple value.
+        struct IsSimple;
+
+        impl<'de> de::DeserializeSeed<'de> for IsSimple {
+            type Value = bool;
+
+            #[inline]
+            fn deserialize<D: de::Deserializer<'de>>(self, name: D) -> Result<bool, D::Error> {
+                name.deserialize_str(self)
+            }
+        }
+
+        impl de::Visitor<'_> for IsSimple {
+            type Value = bool;
+
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a CBOR tag or simple value")
+            }
+
+            #[inline]
+            fn visit_str<E: de::Error>(self, name: &str) -> Result<bool, E> {
+                match name {
+                    crate::tag::TAGGED => Ok(false),
+                    crate::simple::VALUE => Ok(true),
+                    _ => Err(E::custom("expected tag or simple value")),
+                }
+            }
+        }
+
+        let (is_simple, data) = acc.variant_seed(IsSimple)?;
+        if is_simple {
             let value = data.newtype_variant::<u8>()?;
             let simple = crate::Simple::new(value)
                 .ok_or_else(|| de::Error::custom("invalid CBOR simple value"))?;
             return Ok(Value::Simple(simple));
-        }
-
-        if name != crate::tag::TAGGED {
-            return Err(de::Error::custom("expected tag or simple value"));
         }
 
         data.tuple_variant(2, Inner)

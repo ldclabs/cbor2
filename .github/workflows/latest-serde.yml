@@ -1,0 +1,24 @@
+name: Latest serde
+
+# `src/flatten.rs` relies on `__private_visit_untagged_option`, a hidden serde
+# method without a stability guarantee. `Cargo.lock` keeps the main CI on a
+# known serde, so check new releases on a schedule, before users meet them.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo update serde serde_core serde_derive
+      - run: cargo test -p cbor2 --all-features --test it

@@ -159,6 +159,26 @@ fn value_array_to_vec_allocates_once() {
 }
 
 #[test]
+fn value_tags_and_simples_do_not_allocate_their_protocol_names() {
+    const N: usize = 256;
+    let array = |item: &[u8]| [&[0x99, 0x01, 0x00], item.repeat(N).as_slice()].concat();
+
+    // One array buffer; a tag additionally boxes its content.
+    for (item, calls) in [(&[0xf0][..], 1), (&[0xc1, 0x07][..], 1 + N)] {
+        let bytes = array(item);
+        let (value, counts) = measured(|| cbor2::from_slice::<cbor2::Value>(&bytes).unwrap());
+        assert_eq!(value.as_array().unwrap().len(), N);
+        assert_eq!(cbor2::to_vec(&value).unwrap(), bytes);
+        assert_eq!(counts.0, calls);
+
+        let (from_reader, counts) =
+            measured(|| cbor2::from_reader::<cbor2::Value, _>(bytes.as_slice()).unwrap());
+        assert_eq!(from_reader, value);
+        assert_eq!(counts.0, calls);
+    }
+}
+
+#[test]
 fn pretty_indefinite_map_only_allocates_output() {
     let mut bytes = vec![0xbf];
     for n in 0..128u64 {

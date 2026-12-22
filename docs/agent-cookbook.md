@@ -100,7 +100,9 @@ printf "{1: h'dead'}" | cbor encode --cdn --hex
 ## Borrow Text and Bytes From Input
 
 Borrowing only works from `from_slice`, and only for definite-length text or
-byte strings.
+byte strings. Prefer it on decode-heavy paths whose input outlives the result:
+it saves an allocation and a copy per string. Use `Cow<'a, str>` with
+`#[serde(borrow)]` when the input may contain indefinite-length text.
 
 ```rust
 use serde::Deserialize;

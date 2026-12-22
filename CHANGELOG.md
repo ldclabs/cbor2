@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.3.1] - 2026-12-22
+
+### Fixed
+
+* `to_vec_into` restores the buffer to its original length when encoding
+  fails, like `to_canonical_vec_into`, instead of leaving a partial item.
+* Serialize `Value::Float` as `f64`. Text formats such as JSON printed values
+  that fit an `f32` in their shorter `f32` spelling, which parses back as a
+  different number. CBOR output is unchanged.
+* Report invalid UTF-8 in `char` values and struct field names at the offset
+  of the text body, matching `String` and `validate`.
+
+### Performance
+
+* Decoding a tag or simple value into `Value` no longer allocates a temporary
+  `String` for the internal variant name.
+
+### Documentation
+
+* Document the stack use per nesting level, and recommend borrowed fields for
+  decode-heavy paths.
+
 ## [1.3.0] - 2026-12-14
 
 ### Changed

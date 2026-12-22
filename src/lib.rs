@@ -131,8 +131,33 @@ let value: Borrowed<'_> = cbor2::from_slice(&bytes).unwrap();
 assert_eq!(value, Borrowed { label: "hi", payload: &[0xde, 0xad] });
 ```
 
+Every owned `String` or byte buffer costs an allocation and a copy, which
+dominates decoding of text-heavy records. When the input outlives the result,
+borrowed fields are the simplest way to decode faster.
+
 Indefinite-length strings are accepted for owned targets, but cannot be
-borrowed because their logical body is split across segments.
+borrowed because their logical body is split across segments. A borrowed
+`Cow` field takes both: it borrows when it can and allocates when it must.
+
+```rust
+use serde::Deserialize;
+use std::borrow::Cow;
+
+#[derive(Deserialize)]
+struct Record<'a> {
+    #[serde(borrow)]
+    label: Cow<'a, str>,
+}
+
+let whole = hex::decode("a1656c6162656c626869").unwrap(); // {"label": "hi"}
+let record: Record<'_> = cbor2::from_slice(&whole).unwrap();
+assert!(matches!(record.label, Cow::Borrowed("hi")));
+
+// The same text split into two segments.
+let split = hex::decode("a1656c6162656c7f61686169ff").unwrap();
+let record: Record<'_> = cbor2::from_slice(&split).unwrap();
+assert!(matches!(record.label, Cow::Owned(text) if text == "hi"));
+```
 
 # Dynamic values
 
@@ -553,7 +578,8 @@ This implementation is wire-compatible with
   of those forms.
 * **Deeply nested input fails with
   [`RecursionLimitExceeded`](de::Error::RecursionLimitExceeded)** instead of
-  exhausting the stack; see [`de::Deserializer::with_recursion_limit`].
+  exhausting the stack; see [`de::DEFAULT_RECURSION_LIMIT`] for the stack it
+  needs and how to lower it for small stacks.
 
 # History
 

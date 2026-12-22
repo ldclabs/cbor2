@@ -56,10 +56,9 @@ impl ser::Serialize for Value {
                 acc.end()
             }
 
-            Value::Float(x) => match crate::core::f64_to_f32(*x) {
-                Some(bits) => serializer.serialize_f32(f32::from_bits(bits)),
-                None => serializer.serialize_f64(*x),
-            },
+            // CBOR output narrows losslessly on its own. Text formats such as
+            // JSON would print a narrowed f32 as a different decimal number.
+            Value::Float(x) => serializer.serialize_f64(*x),
 
             Value::Integer(x) => {
                 if let Ok(x) = u64::try_from(*x) {

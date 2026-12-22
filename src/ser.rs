@@ -1366,13 +1366,20 @@ pub fn to_vec<T: ?Sized + ser::Serialize>(value: &T) -> Result<Vec<u8>, Error> {
 /// generic `std::io::Write` adapter when `std` is enabled), this writes
 /// directly into `buffer` and honors capacity reservation hints, making it
 /// the preferred entry point when reusing a scratch `Vec<u8>`.
+///
+/// If encoding fails, `buffer` is restored to its original length.
 #[cfg(feature = "alloc")]
 #[inline]
 pub fn to_vec_into<T: ?Sized + ser::Serialize>(
     value: &T,
     buffer: &mut Vec<u8>,
 ) -> Result<(), Error> {
-    to_writer(value, VecWriter(buffer))
+    let start = buffer.len();
+    let result = to_writer(value, VecWriter(buffer));
+    if result.is_err() {
+        buffer.truncate(start);
+    }
+    result
 }
 
 /// Serializes a value as CBOR into the front of `buffer`, returning the

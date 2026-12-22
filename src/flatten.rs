@@ -396,6 +396,7 @@ impl<'de> de::Deserializer<'de> for Extensions<'_, 'de> {
     }
     // Serde’s flatten-specific option visitor can return None if the inner
     // struct is missing required fields. It works with our raw entries too.
+    // The method is private to serde; the latest-serde workflow watches it.
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
         visitor
             .__private_visit_untagged_option(self)

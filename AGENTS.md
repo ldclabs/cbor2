@@ -101,6 +101,8 @@ CLI behavior to preserve:
   readers) when trailing data must fail.
 - `from_slice` is the borrowed path. Definite-length text and byte strings can
   deserialize as borrowed `&str` and `serde_bytes` values from the input.
+  Prefer borrowed fields on decode-heavy paths; they save an allocation and a
+  copy per string.
 - `from_reader` copies because it cannot borrow from a generic stream.
 - Indefinite-length text and byte strings can decode into owned targets, but
   cannot be borrowed as one contiguous slice.
