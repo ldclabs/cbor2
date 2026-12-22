@@ -1024,9 +1024,12 @@ fn to_vec_into_and_to_canonical_vec_into_append_and_rollback() {
     // already been written, whether or not they made the buffer grow.
     let cell = std::cell::RefCell::new(1u8);
     let _guard = cell.borrow_mut();
-    for sibling in ["short", &"x".repeat(10_000)] {
-        let mut buf = vec![0xaa, 0xbb];
+    for (sibling, grows) in [("short", false), ("x".repeat(10_000).as_str(), true)] {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(&[0xaa, 0xbb]);
+        let capacity = buf.capacity();
         assert!(cbor2::to_vec_into(&(sibling, &cell), &mut buf).is_err());
+        assert_eq!(buf.capacity() > capacity, grows);
         assert_eq!(buf, [0xaa, 0xbb]);
         // The buffer stays usable for the next item.
         cbor2::to_vec_into(&7u8, &mut buf).unwrap();

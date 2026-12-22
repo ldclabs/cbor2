@@ -127,6 +127,7 @@ mod synthetic {
     pub enum Variant {
         Index(u64),
         Name(&'static str),
+        Bytes(&'static [u8]),
         NotAnIdentifier,
     }
 
@@ -168,6 +169,7 @@ mod synthetic {
             let value = match self.variant {
                 Variant::Index(x) => seed.deserialize(U64Deserializer::new(x))?,
                 Variant::Name(x) => seed.deserialize(StrDeserializer::new(x))?,
+                Variant::Bytes(x) => seed.deserialize(x.into_deserializer())?,
                 Variant::NotAnIdentifier => seed.deserialize(BoolDeserializer::new(true))?,
             };
             Ok((value, self))
@@ -294,6 +296,22 @@ mod synthetic {
     fn value_accepts_the_tagged_variant() {
         let value = Value::deserialize(enum_de(Variant::Name("@@TAGGED@@"), vec![9u64, 5]));
         assert_eq!(value.unwrap(), Value::Tag(9, Box::new(Value::from(5))));
+    }
+
+    #[test]
+    fn value_accepts_protocol_names_as_bytes() {
+        let tag = Value::deserialize(enum_de(Variant::Bytes(b"@@TAGGED@@"), vec![9u64, 5]));
+        assert_eq!(tag.unwrap(), Value::Tag(9, Box::new(Value::from(5))));
+
+        let simple = Value::deserialize(enum_de(Variant::Bytes(b"@@VALUE@@"), vec![59u8]));
+        assert_eq!(
+            simple.unwrap(),
+            Value::Simple(cbor2::Simple::new(59).unwrap())
+        );
+
+        for name in [b"unknown".as_slice(), b"\xff"] {
+            assert!(Value::deserialize(enum_de(Variant::Bytes(name), vec![9u64, 5])).is_err());
+        }
     }
 
     #[test]

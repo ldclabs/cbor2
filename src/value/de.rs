@@ -201,6 +201,13 @@ impl<'de> de::Visitor<'de> for Visitor {
                     _ => Err(E::custom("expected tag or simple value")),
                 }
             }
+
+            // Like serde's String visitor, accept UTF-8 names supplied as bytes.
+            fn visit_bytes<E: de::Error>(self, name: &[u8]) -> Result<bool, E> {
+                let name = core::str::from_utf8(name)
+                    .map_err(|_| E::invalid_value(de::Unexpected::Bytes(name), &self))?;
+                self.visit_str(name)
+            }
         }
 
         let (is_simple, data) = acc.variant_seed(IsSimple)?;
