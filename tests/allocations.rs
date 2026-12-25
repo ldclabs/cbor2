@@ -112,6 +112,23 @@ fn raw_writes_and_sizing_do_not_allocate() {
     assert_eq!(counts, (1, output.len()));
 }
 
+#[test]
+fn canonical_validation_does_not_allocate() {
+    let value = cbor2::cbor!({ "a": [1, 2.5], "b": { "c": null } }).unwrap();
+    let bytes = cbor2::to_canonical_vec(&value).unwrap();
+    let (result, counts) = measured(|| cbor2::validate_canonical_slice(&bytes));
+    result.unwrap();
+    assert_eq!(counts, (0, 0));
+    let (kept, counts) = measured(|| cbor2::canonical_superset(&bytes, &[0xa0], 16));
+    assert!(kept);
+    assert_eq!(counts, (0, 0));
+    // Rejecting input stays allocation-free through the structured error.
+    let options = cbor2::ValidateOptions::canonical();
+    let (result, counts) = measured(|| cbor2::validate_slice_with(&[0x18, 0x01], &options));
+    assert!(result.is_err());
+    assert_eq!(counts, (0, 0));
+}
+
 #[cfg(feature = "derive")]
 #[test]
 fn value_array_allocates_one_container() {

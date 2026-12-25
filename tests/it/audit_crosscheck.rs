@@ -31,6 +31,8 @@ fn crosscheck_validators_raw_and_async_on_small_and_random_inputs() {
         let validated_outcome = outcome(validated);
         let reader = cbor2::validate(input).is_ok();
         assert_eq!(slice, reader, "validators differ: {input:x?}");
+        let preset = cbor2::validate_slice_with(input, &cbor2::ValidateOptions::well_formed());
+        assert_eq!(slice, preset.is_ok(), "preset differs: {input:x?}");
         let mut source = Reader(input);
         let async_result = block_on(cbor2::async_io::read_item_with_limit(&mut source, 256));
         let async_valid = async_result.is_ok() && source.0.is_empty();
@@ -319,6 +321,20 @@ fn crosscheck_decoders_and_encoders_on_generated_items() {
                 }
                 let again: Value = cbor2::from_slice(&direct).unwrap();
                 assert_eq!(cbor2::to_canonical_vec_with(&again, order).unwrap(), direct);
+                // Dropping a map entry leaves a subset, in that direction only.
+                if let Value::Map(mut pairs) = again {
+                    if !pairs.is_empty() {
+                        pairs.remove(pairs.len() / 2);
+                        let fewer =
+                            cbor2::to_canonical_vec_with(&Value::Map(pairs), order).unwrap();
+                        let superset = |a: &[u8], b: &[u8]| {
+                            let depth = cbor2::de::DEFAULT_RECURSION_LIMIT;
+                            cbor2::canonical_superset_with_order(a, b, depth, order)
+                        };
+                        assert!(superset(&direct, &fewer), "{order:?} {direct:x?}");
+                        assert!(!superset(&fewer, &direct), "{order:?} {direct:x?}");
+                    }
+                }
             }
         }
 
@@ -335,11 +351,21 @@ fn crosscheck_decoders_and_encoders_on_generated_items() {
             // model of the same item, which keeps undefined, must agree.
             let model = Value::serialized(&raw).ok();
             for order in [KeyOrder::Bytewise, KeyOrder::LengthFirst] {
+                let canonical = cbor2::to_canonical_vec_with(&raw, order).ok();
                 assert_eq!(
-                    cbor2::to_canonical_vec_with(&raw, order).ok(),
+                    canonical,
                     model.clone().and_then(|value| modeled(value, order)),
                     "raw {order:?} {input:x?}"
                 );
+                // The validator accepts exactly what the encoder would emit.
+                if let Some(canonical) = canonical {
+                    let opts = cbor2::ValidateOptions::canonical().with_key_order(order);
+                    assert_eq!(
+                        cbor2::validate_slice_with(&input, &opts).is_ok(),
+                        canonical == input,
+                        "{order:?} {input:x?}"
+                    );
+                }
             }
         }
     }

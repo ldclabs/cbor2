@@ -207,6 +207,11 @@ CBOR sequences and canonical encoding.
   including text UTF-8), `serialized_size` computes the exact encoded size of
   any serializable value and `to_slice` encodes into a caller-provided
   buffer; none of them allocates heap memory.
+* **Deterministic validation** — `validate_canonical_slice` checks received
+  bytes against RFC 8949 §4.2.1 without decoding them, `validate_slice_with`
+  adds size limits and protocol restrictions, and `canonical_superset` checks
+  that one deterministic item keeps every entry of another. All three work
+  without a heap.
 * **Async item I/O** — the `async_io` module frames complete CBOR items on
   async byte streams, then reuses the normal synchronous serde API once an
   item is buffered. Bounded read helpers are available for untrusted streams.
@@ -215,7 +220,8 @@ CBOR sequences and canonical encoding.
 * **`no_std` support** — `default-features = false, features = ["alloc"]`
   provides heap-backed encoding, decoding and diagnostics;
   without `alloc` the crate still serializes (`to_writer`/`to_slice`/
-  `serialized_size`), checks well-formedness and speaks the `core` header codec.
+  `serialized_size`), checks well-formedness and deterministic encoding, and
+  speaks the `core` header codec.
 
 ## Crate features
 
@@ -233,10 +239,10 @@ CBOR sequences and canonical encoding.
 
 With no features at all the crate is a `#![no_std]` core for constrained
 targets: streaming serialization with `to_writer`/`to_slice`/
-`serialized_size`, `validate`/`validate_slice`, the `tag` wrappers and the
-`core` header codec. Deserializing through serde requires `alloc`. Readers and writers
-implement the small `cbor2::io` traits, which are provided for byte slices
-(and `Vec<u8>` with `alloc`):
+`serialized_size`, `validate`/`validate_slice`, the deterministic validators,
+the `tag` wrappers and the `core` header codec. Deserializing through serde
+requires `alloc`. Readers and writers implement the small `cbor2::io` traits,
+which are provided for byte slices (and `Vec<u8>` with `alloc`):
 
 ```toml
 [dependencies]
@@ -568,6 +574,36 @@ Use `Deserializer::from_slice(&stream).into_raw_iter()` or
 `Deserializer::from_reader(reader).into_raw_iter()` to capture each item's
 original bytes as a `RawValue` in a single validating pass. Both iterators
 stop at EOF or after the first error.
+
+### Deterministic validation
+
+Use `validate_canonical_slice` when a peer must send deterministic CBOR, for
+example before checking a signature or hash. `validate_slice_with` takes
+`ValidateOptions`, which can be a `const`, and reports the reason and byte
+offset of a failure:
+
+```rust
+use cbor2::{SimplePolicy, TagPolicy, ValidateOptions};
+
+let value = cbor2::cbor!({ "b": true, "a": 1 }).unwrap();
+let item = cbor2::to_canonical_vec(&value).unwrap();
+assert!(cbor2::validate_canonical_slice(&item).is_ok());
+assert!(cbor2::validate_canonical_slice(&[0x18, 0x01]).is_err()); // 1 in two bytes
+
+const PROFILE: ValidateOptions = ValidateOptions::canonical()
+    .with_max_bytes(4096)
+    .with_max_depth(16)
+    .with_tags(TagPolicy::Forbid)
+    .with_simples(SimplePolicy::BoolAndNull);
+assert!(cbor2::validate_slice_with(&item, &PROFILE).is_ok());
+
+// The item keeps every entry of {"a": 1}.
+assert!(cbor2::canonical_superset(&item, b"\xa1\x61a\x01", 16));
+```
+
+`canonical_superset` expects both inputs to be deterministic already, so
+validate untrusted bytes first. For RFC 7049 key order, use
+`with_key_order(KeyOrder::LengthFirst)` and `canonical_superset_with_order`.
 
 ### Async item I/O
 

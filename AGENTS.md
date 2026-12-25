@@ -9,9 +9,10 @@ CBOR examples.
 The default build (`cbor2 = "1"`) is `std` and already covers `to_vec`,
 `to_vec_into`, `to_writer`, `from_slice`, `from_reader`, `validate`,
 `validate_slice`, `Value`, `Simple`, `RawValue`, `cbor!`, the canonical
-encoders, CDN/diagnostic output (`to_cdn*` / `diagnostic*`) and the
-runtime-neutral `async_io` helpers. Add a feature only for the rows that
-need one:
+encoders and validators, CDN/diagnostic output (`to_cdn*` / `diagnostic*`) and
+the runtime-neutral `async_io` helpers. The validators, including
+`validate_canonical_slice`, `validate_slice_with` and `canonical_superset`,
+also work without a heap. Add a feature only for the rows that need one:
 
 | Need | Manifest line |
 | --- | --- |
@@ -45,6 +46,9 @@ feature is the most common compile failure — set the manifest first.
 | Dynamic or unknown shape | `cbor2::Value` or `cbor2::cbor!` | Untyped maps of JSON strings |
 | Preserve CBOR simple values | `cbor2::Simple` or `Value::Simple` | Collapsing registered simple values into ad hoc integers |
 | Deterministic bytes for signatures | `to_canonical_vec` / `to_canonical_vec_into` / `to_canonical_writer` | Plain `to_vec` on maps with unspecified order |
+| Reject received bytes that are not deterministic | `cbor2::validate_canonical_slice` | Decoding, re-encoding and comparing |
+| Enforce limits or a protocol profile before decoding | `cbor2::validate_slice_with` with a `const` `ValidateOptions` | Hand-written header checks |
+| Check that one deterministic item keeps every entry of another | `cbor2::canonical_superset` (`_with_order` for length-first keys) | Comparing encoded maps byte for byte |
 | COSE integer keys, arrays, or tags | `#[derive(cbor2::Cbor)]` (feature `derive`) | `serde(rename = "1")` for integer keys |
 | Async read/write of a typed value | `cbor2::async_io::{read_value, write_value}` | Treating serde itself as async |
 | Async read from an untrusted stream | `cbor2::async_io::read_value_with_limit` / `read_item_with_limit` | Unbounded helpers without an outer message limit |
@@ -99,6 +103,18 @@ CLI behavior to preserve:
 - `from_slice` and `from_reader` deserialize one leading CBOR item. They are
   not exact-buffer validators. Use `validate_slice` (or `validate` for
   readers) when trailing data must fail.
+- `validate_canonical_slice` requires one item in RFC 8949 §4.2.1 form with
+  bytewise key order. For length-first input, pass
+  `ValidateOptions::canonical().with_key_order(KeyOrder::LengthFirst)` to
+  `validate_slice_with`.
+- `ValidateOptions::with_unique_map_keys` compares encoded bytes, so outside
+  canonical mode the same key in two widths (`0x01`, `0x1801`) is not a
+  duplicate. Use canonical options when untrusted input must not hold any.
+- `canonical_superset` assumes both inputs are deterministic; validate
+  untrusted bytes first. It returns `false` for a missing or changed entry and
+  also for input nested deeper than `max_depth`.
+- Import the validators and their options from the crate root. `cbor2::validate`
+  is a function, not a module.
 - `from_slice` is the borrowed path. Definite-length text and byte strings can
   deserialize as borrowed `&str` and `serde_bytes` values from the input.
   Prefer borrowed fields on decode-heavy paths; they save an allocation and a

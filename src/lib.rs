@@ -396,6 +396,11 @@ well-formed CBOR item (including text UTF-8 validity), [`serialized_size`]
 computes the exact encoded size of any serializable value, and [`to_slice`]
 encodes into a caller-provided buffer.
 
+[`validate_canonical_slice`] also requires deterministic encoding (RFC 8949
+§4.2.1), and [`validate_slice_with`] applies the size limits, key order and
+tag or simple-value restrictions of a protocol. [`canonical_superset`] checks
+that one deterministic item keeps every entry of another.
+
 ```rust
 let value = ("hello", vec![1u8, 2, 3]);
 let bytes = cbor2::to_vec(&value).unwrap();
@@ -631,7 +636,9 @@ mod raw;
 pub mod ser;
 pub mod simple;
 pub mod tag;
-pub mod validate;
+// Private: a public module would share its name with the `validate` function,
+// which breaks doc links and `use cbor2::validate;` next to a local module.
+mod validate;
 #[cfg(feature = "alloc")]
 pub mod value;
 

@@ -23,7 +23,7 @@
 use alloc::collections::BTreeSet;
 use core::cmp::Ordering;
 
-use crate::core::{f16_to_f64, f32_to_f64, f64_to_f16, f64_to_f32, tag};
+use crate::core::{f32_to_f64, f64_to_f16, f64_to_f32, tag};
 use crate::de::DEFAULT_RECURSION_LIMIT;
 
 /// The map key ordering used by deterministic CBOR encoding and validation.
@@ -47,7 +47,9 @@ pub enum KeyOrder {
     /// keys of equal length sort bytewise.
     ///
     /// This is the "Canonical CBOR" ordering of RFC 7049 §3.9, kept in
-    /// RFC 8949 §4.2.3 for backwards compatibility.
+    /// RFC 8949 §4.2.3 for backwards compatibility. Use it to interoperate
+    /// with protocols and implementations built on the older rule (for
+    /// example, `ciborium`'s canonical module).
     LengthFirst,
 }
 
@@ -196,7 +198,12 @@ impl ValidateOptions {
         self
     }
 
-    /// Sets the maximum container/tag nesting depth (`0` allows scalars only).
+    /// Sets the maximum container/tag nesting depth.
+    ///
+    /// The root item is at depth 0 and the contents of an array, map or tag
+    /// are one level deeper, so `0` accepts only scalars and empty
+    /// containers. Validation recurses once per level; see
+    /// [`DEFAULT_RECURSION_LIMIT`] before raising the limit.
     #[inline]
     pub const fn with_max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = max_depth;
@@ -250,6 +257,11 @@ impl ValidateOptions {
 
     /// Requires or relaxes duplicate raw map-key rejection when canonical
     /// validation is disabled.
+    ///
+    /// Keys are compared by their encoded bytes, so `1` written once as
+    /// `0x01` and once as `0x1801` is not reported. If untrusted input must
+    /// not hold duplicates, use canonical validation, which rejects the
+    /// second spelling.
     #[inline]
     pub const fn with_unique_map_keys(mut self, unique_map_keys: bool) -> Self {
         self.unique_map_keys = unique_map_keys || self.canonical;
@@ -445,10 +457,9 @@ impl From<ValidateError> for crate::de::Error {
             ValidateErrorKind::InputTooLarge => {
                 crate::de::Error::semantic(err.offset, "input exceeds maximum byte limit")
             }
-            ValidateErrorKind::IndefiniteLength => crate::de::Error::semantic(
-                err.offset,
-                "indefinite-length encoding is not canonical",
-            ),
+            ValidateErrorKind::IndefiniteLength => {
+                crate::de::Error::semantic(err.offset, "indefinite-length CBOR item forbidden")
+            }
             ValidateErrorKind::NonCanonical => {
                 crate::de::Error::semantic(err.offset, "non-canonical CBOR encoding")
             }
@@ -484,7 +495,13 @@ impl From<ValidateError> for crate::de::Error {
 /// RFC 8949 §4.2.1, without allocating heap memory.
 ///
 /// Use [`validate_slice_with`] when custom size/depth/node limits, key
-/// ordering, or tag/simple-value profile restrictions are required.
+/// ordering, or tag/simple-value profile restrictions are required. Its
+/// [`ValidateError`] never allocates either, whereas with `alloc` the message
+/// of an [`Error::Semantic`](crate::de::Error::Semantic) returned here does.
+///
+/// Map keys are compared by their encoded bytes. A map with both `0.0` and
+/// `-0.0` as keys passes, although the canonical encoders reject the two as
+/// duplicates.
 ///
 /// ```rust
 /// assert!(cbor2::validate_canonical_slice(b"\xa2\x61a\x01\x61b\x02").is_ok());
@@ -499,10 +516,11 @@ pub fn validate_canonical_slice(slice: &[u8]) -> Result<(), crate::de::Error> {
 
 /// Validates that `slice` contains exactly one CBOR item satisfying `options`.
 ///
-/// Canonical validation (`options.canonical == true`) never allocates heap
-/// memory. Non-canonical unique-key mode stays on the stack for maps up to 16
-/// entries and falls back to `BTreeSet` when `alloc` is enabled (or an
-/// in-place slice scan on `no_std` targets without `alloc`).
+/// Canonical validation never allocates heap memory. Non-canonical unique-key
+/// mode stays on the stack for maps up to 16 entries and falls back to
+/// `BTreeSet` when `alloc` is enabled. Without `alloc` it rescans the earlier
+/// entries for each further key, which takes quadratic time: limit untrusted
+/// maps with [`ValidateOptions::with_max_container_len`].
 ///
 /// ```rust
 /// use cbor2::{SimplePolicy, TagPolicy, ValidateErrorKind, ValidateOptions};
@@ -550,8 +568,11 @@ pub fn validate_slice_with(slice: &[u8], options: &ValidateOptions) -> Result<()
 /// [`KeyOrder::Bytewise`], allowing maps in `superset` to carry extra entries.
 ///
 /// Both slices must use RFC 8949 §4.2.1 deterministic encoding (for example,
-/// verified via [`validate_canonical_slice`] or [`validate_slice_with`] and
-/// produced by [`to_canonical_vec`](crate::to_canonical_vec)).
+/// verified via [`validate_canonical_slice`] or [`validate_slice_with`], or
+/// produced by `to_canonical_vec`, which needs `alloc`).
+///
+/// `max_depth` counts levels like [`ValidateOptions::with_max_depth`]. Input
+/// nested deeper returns `false`, just like a missing or changed entry.
 ///
 /// ```rust
 /// // {"a": 1, "b": false} holds {"a": 1}
@@ -575,6 +596,8 @@ pub fn canonical_superset(superset: &[u8], subset: &[u8], max_depth: usize) -> b
 /// Checks without heap allocation whether deterministic CBOR `superset`
 /// preserves every entry of deterministic CBOR `subset` unchanged under `order`,
 /// allowing maps in `superset` to carry extra entries.
+///
+/// See [`canonical_superset`] for the input requirements and `max_depth`.
 pub fn canonical_superset_with_order(
     superset: &[u8],
     subset: &[u8],
@@ -982,7 +1005,6 @@ impl<'a> Scanner<'a> {
                         if is_nan && bits != 0x7e00 {
                             return Err(ValidateError::new(ValidateErrorKind::NonCanonical, start));
                         }
-                        let _ = f16_to_f64(bits);
                         Ok(())
                     }
                     26 => {
@@ -1421,12 +1443,93 @@ mod tests {
             i += 1;
         }
         assert!(validate_slice_with(&map, &legacy).is_ok());
-        // Duplicate the first key at the final slot.
-        map[1 + 19 * 2] = 19;
+        // Duplicate the first key at the final slot, then one past the 16
+        // inline slots, which only the fallback finds.
+        for key in [19, 2] {
+            map[1 + 19 * 2] = key;
+            assert_eq!(
+                validate_slice_with(&map, &legacy).unwrap_err().kind(),
+                ValidateErrorKind::DuplicateMapKey
+            );
+        }
+    }
+
+    #[test]
+    fn unique_key_fallback_steps_over_nested_values() {
+        // The first value holds every shape the rescan without `alloc` skips.
+        const VALUE: &[u8] = b"\x9f\x82\x01\x19\x01\x00\xa1\x03\x04\xc1\x05\x5f\x41\x00\xff\
+            \x7f\x61a\xff\xbf\x06\xf9\x00\x00\xff\xff";
+        // {0: VALUE, 1: true, ..., 17: true}
+        let mut map = [0xf5u8; 2 + VALUE.len() + 17 * 2];
+        map[0] = 0xb2; // map(18)
+        map[1] = 0;
+        map[2..2 + VALUE.len()].copy_from_slice(VALUE);
+        for key in 1..=17u8 {
+            map[VALUE.len() + 2 * usize::from(key)] = key;
+        }
+        let options = ValidateOptions::well_formed().with_unique_map_keys(true);
+        assert_eq!(validate_slice_with(&map, &options), Ok(()));
+        let last = map.len() - 2;
+        map[last] = 16;
         assert_eq!(
-            validate_slice_with(&map, &legacy).unwrap_err().kind(),
-            ValidateErrorKind::DuplicateMapKey
+            validate_slice_with(&map, &options),
+            Err(ValidateError::new(ValidateErrorKind::DuplicateMapKey, last))
         );
+    }
+
+    #[test]
+    fn limits_apply_exactly_at_their_boundaries() {
+        use ValidateErrorKind::*;
+
+        // [[1], 100]: 5 bytes, 4 items, at most 2 entries, nested 2 deep.
+        let input = b"\x82\x81\x01\x18\x64";
+        let options = ValidateOptions::canonical();
+        for (fits, exceeds, kind, offset) in [
+            (
+                options.with_max_bytes(5),
+                options.with_max_bytes(4),
+                InputTooLarge,
+                4,
+            ),
+            (
+                options.with_max_depth(2),
+                options.with_max_depth(1),
+                DepthLimitExceeded,
+                2,
+            ),
+            (
+                options.with_max_nodes(4),
+                options.with_max_nodes(3),
+                NodeLimitExceeded,
+                3,
+            ),
+            (
+                options.with_max_container_len(2),
+                options.with_max_container_len(1),
+                ContainerTooLong,
+                0,
+            ),
+        ] {
+            assert_eq!(validate_slice_with(input, &fits), Ok(()));
+            assert_eq!(
+                validate_slice_with(input, &exceeds),
+                Err(ValidateError::new(kind, offset))
+            );
+        }
+        // An empty container has no contents one level deeper.
+        let flat = options.with_max_depth(0);
+        assert_eq!(validate_slice_with(b"\xa0", &flat), Ok(()));
+        assert!(validate_slice_with(b"\x81\x01", &flat).is_err());
+
+        // Indefinite-length containers are counted as they are read.
+        for input in [&b"\x9f\x01\x02\xff"[..], b"\xbf\x01\x02\x03\x04\xff"] {
+            for unique in [false, true] {
+                let options = ValidateOptions::well_formed().with_unique_map_keys(unique);
+                let check = |len| validate_slice_with(input, &options.with_max_container_len(len));
+                assert_eq!(check(2), Ok(()));
+                assert_eq!(check(1).unwrap_err().kind(), ContainerTooLong);
+            }
+        }
     }
 
     #[test]
@@ -1445,5 +1548,17 @@ mod tests {
         ));
         // Trailing bytes rejected even when equal.
         assert!(!canonical_superset(b"\x01\x02", b"\x01\x02", 16));
+        // Length-first input needs the matching order: -1 (0x20) before 100.
+        let (kept, item) = (b"\xa2\x20\xf4\x18\x64\xf5", b"\xa1\x18\x64\xf5");
+        assert!(canonical_superset_with_order(
+            kept,
+            item,
+            16,
+            KeyOrder::LengthFirst
+        ));
+        assert!(!canonical_superset(kept, item, 16));
+        // The depth limit covers extra entries too: {1: [2]} holds {}.
+        assert!(canonical_superset(b"\xa1\x01\x81\x02", b"\xa0", 2));
+        assert!(!canonical_superset(b"\xa1\x01\x81\x02", b"\xa0", 1));
     }
 }

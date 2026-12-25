@@ -128,9 +128,10 @@ assert_eq!(photo, back);
 * **鲁棒的解码** —— 妥善处理不定长数据项、分段字符串、重复 map 键、未知标签和 CBOR 序列（RFC 8742）；限制递归深度，并防止伪造的长度触发巨额内存分配。
 * **简明诊断表示法 (Concise Diagnostic Notation)** —— `to_cdn` 可以将原始 CBOR 渲染为由 IETF 简明诊断表示法草案（CDN，`draft-ietf-cbor-edn-literals-29`）规范化的易读文本形式。分段字节串和文本串分别输出为 `ilbs<<...>>` 和 `ilts<<...>>`，保留原有分段边界。API 命名保持了显式的方向性：`to_cdn*` 将 CBOR 字节渲染为 CDN 文本（随 `alloc`/`std` 默认提供），而启用可选的 `cdn-parse` 特性后，`cdn_to_vec`、`cdn_sequence_to_vec` 和 `from_cdn` 则将 CDN 文本解析为 CBOR 字节或 serde 值；较旧的 `diagnostic*` 名称作为兼容类别名予以保留。CDN 输入支持注释、基于编码的字节字符串、嵌入式 CBOR 序列、编码指示器、标签、简单值，以及 `dt`/`DT`、`ip`/`IP`、`b1`/`t1`、`ilbs`/`ilts`、`bytes`、`same` 和 `float` 等应用扩展；启用 `cdn` 特性后还会添加依赖外部 crate 的 `hash`、`cri` 和 `CRI`。`bytes<<"ä", h'2f'>>` 会生成 `h'c3a42f'`，而 `same<< float'47110815', 0x1.22102ap+15 >>` 会校验同一数据项的不同写法并输出第一个实参。`Value` 通过相同的表示法实现 `Display`，并将其缩进形式作为 `Debug` 实现。对于整数键协议 map，`to_cdn_pretty_with_key_comments` 可以在传输整数键旁边添加 CDN `# "iss"` 类似的注释。
 * **无分配辅助函数** —— `validate` 与零拷贝的 `validate_slice` 是针对单个 CBOR 数据项的格式完好性检查（RFC 8949 §5.3.1，包括文本 UTF-8），`serialized_size` 计算任何可序列化值的精确编码大小，而 `to_slice` 则将数据编码到调用者提供的缓冲区中；这些操作均不分配堆内存。
+* **确定性校验** —— `validate_canonical_slice` 无需解码即可检查收到的字节是否符合 RFC 8949 §4.2.1，`validate_slice_with` 可附加大小上限和协议限制，`canonical_superset` 检查一个确定性数据项是否保留了另一个的全部条目。三者都不需要堆。
 * **异步项 I/O** —— `async_io` 模块在异步字节流上对完整的 CBOR 项进行分帧，随后在数据项缓冲完成后复用正常的同步 serde API。针对不受信任的流，提供了有界的读取辅助函数。
 * **底层标头编解码器** —— `core` 模块为需要精确传输控制的应用暴露了拉取/推送式 `Header` 接口。
-* **`no_std` 支持** —— `default-features = false, features = ["alloc"]` 可使用基于堆的编解码和诊断 API；即使在没有 `alloc` 的情况下，此 crate 仍然可以进行序列化（`to_writer`/`to_slice`/`serialized_size`）、格式完好性检查，并支持 `core` 标头编解码器。
+* **`no_std` 支持** —— `default-features = false, features = ["alloc"]` 可使用基于堆的编解码和诊断 API；即使在没有 `alloc` 的情况下，此 crate 仍然可以进行序列化（`to_writer`/`to_slice`/`serialized_size`）、格式完好性检查和确定性校验，并支持 `core` 标头编解码器。
 
 ## Crate 特性
 
@@ -146,7 +147,7 @@ assert_eq!(photo, back);
 | `futures`   | 否               | 为 `futures_io::AsyncRead`/`AsyncWrite` 添加 `async_io::futures` 辅助函数。隐式启用 `std`。                                        |
 | `tokio`     | 否               | 为 `tokio::io::AsyncRead`/`AsyncWrite` 添加 `async_io::tokio` 辅助函数。隐式启用 `std`。                                           |
 
-在不启用任何特性的情况下，此 crate 是一个适用于受限目标的 `#![no_std]` 核心库：支持通过 `to_writer`/`to_slice`/`serialized_size` 进行流式序列化、格式完好性验证、`tag` 包装器以及 `core` 标头编解码器。通过 serde 反序列化需要 `alloc`。读取器和写入器实现了简易的 `cbor2::io` 特征，这些特征已为字节切片（以及在启用 `alloc` 时的 `Vec<u8>`）提供：
+在不启用任何特性的情况下，此 crate 是一个适用于受限目标的 `#![no_std]` 核心库：支持通过 `to_writer`/`to_slice`/`serialized_size` 进行流式序列化、格式完好性验证、确定性校验、`tag` 包装器以及 `core` 标头编解码器。通过 serde 反序列化需要 `alloc`。读取器和写入器实现了简易的 `cbor2::io` 特征，这些特征已为字节切片（以及在启用 `alloc` 时的 `Vec<u8>`）提供：
 
 ```toml
 [dependencies]
@@ -432,6 +433,31 @@ assert!(cbor2::validate(&stream[..]).is_err()); // 序列不是单个数据项
 如需逐项保留原始字节，可用 `Deserializer::from_slice(&stream).into_raw_iter()`
 或 `Deserializer::from_reader(reader).into_raw_iter()`。迭代器在一次扫描中完成校验并返回
 `RawValue`，读到输入末尾或首次报错后停止。
+
+### 确定性校验
+
+如果对端必须发送确定性 CBOR（例如在验证签名或哈希之前），请使用 `validate_canonical_slice`。`validate_slice_with` 接受 `ValidateOptions`（可定义为 `const`），并报告失败原因和字节偏移：
+
+```rust
+use cbor2::{SimplePolicy, TagPolicy, ValidateOptions};
+
+let value = cbor2::cbor!({ "b": true, "a": 1 }).unwrap();
+let item = cbor2::to_canonical_vec(&value).unwrap();
+assert!(cbor2::validate_canonical_slice(&item).is_ok());
+assert!(cbor2::validate_canonical_slice(&[0x18, 0x01]).is_err()); // 用两个字节编码的 1
+
+const PROFILE: ValidateOptions = ValidateOptions::canonical()
+    .with_max_bytes(4096)
+    .with_max_depth(16)
+    .with_tags(TagPolicy::Forbid)
+    .with_simples(SimplePolicy::BoolAndNull);
+assert!(cbor2::validate_slice_with(&item, &PROFILE).is_ok());
+
+// 该数据项保留了 {"a": 1} 的全部条目。
+assert!(cbor2::canonical_superset(&item, b"\xa1\x61a\x01", 16));
+```
+
+`canonical_superset` 要求两个输入都已是确定性编码，因此请先校验不受信任的字节。若协议使用 RFC 7049 键序，请使用 `with_key_order(KeyOrder::LengthFirst)` 和 `canonical_superset_with_order`。
 
 ### 异步项 I/O
 
