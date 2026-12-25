@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+* Zero-allocation deterministic and profile-constrained CBOR validation
+  (`validate` module, re-exported at the crate root):
+  * `validate_canonical_slice` checks RFC 8949 §4.2.1 Core Deterministic CBOR
+    (definite lengths, shortest integer/length/tag/simple/float encodings,
+    canonical quiet `NaN`, reduced bignum tags 2 and 3, valid UTF-8, and
+    strictly ascending bytewise map keys) without touching the heap.
+  * `validate_slice_with`, `ValidateOptions`, `TagPolicy`, `SimplePolicy`, and
+    `ValidateError` / `ValidateErrorKind` add `const`-configurable byte, depth,
+    node, and container limits, `KeyOrder` selection, `i64` negative-integer
+    range bounds, tag/simple subset policies, and non-canonical unique-key
+    validation across `no_std`, `alloc`, and `std`.
+  * `canonical_superset` and `canonical_superset_with_order` check without heap
+    allocation whether one deterministic CBOR item preserves every entry of
+    another while allowing maps in the superset to carry extra entries.
+* Expose `KeyOrder` in `no_std` builds without `alloc` (retaining the
+  `cbor2::value::KeyOrder` re-export when `alloc` is enabled).
+
 ## [1.3.1] - 2026-12-22
 
 ### Fixed

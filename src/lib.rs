@@ -631,6 +631,7 @@ mod raw;
 pub mod ser;
 pub mod simple;
 pub mod tag;
+pub mod validate;
 #[cfg(feature = "alloc")]
 pub mod value;
 
@@ -660,9 +661,15 @@ pub use crate::ser::{
     to_canonical_writer, to_canonical_writer_with, to_vec, to_vec_into,
 };
 pub use crate::simple::Simple;
+#[doc(inline)]
+pub use crate::validate::{
+    canonical_superset, canonical_superset_with_order, validate_canonical_slice,
+    validate_slice_with, KeyOrder, SimplePolicy, TagPolicy, ValidateError, ValidateErrorKind,
+    ValidateOptions,
+};
 #[cfg(feature = "alloc")]
 #[doc(inline)]
-pub use crate::value::{KeyOrder, Value};
+pub use crate::value::Value;
 #[doc(hidden)]
 pub use serde as __serde;
 

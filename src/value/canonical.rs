@@ -12,33 +12,7 @@ use crate::ser::{
     check_tag_tuple_variant, classify_newtype_variant, extract_simple, key_for_field_cursor,
     parse_struct_marker, KeyCursor, NewtypeVariantKind, StructShape, TagPairState, VecWriter,
 };
-
-/// The map key ordering used by deterministic encoding.
-///
-/// RFC 8949 defines two deterministic key orderings. They agree whenever
-/// all keys encode to the same length, but differ otherwise: for example,
-/// `100` (`0x1864`) sorts before `-1` (`0x20`) bytewise, but after it
-/// length-first.
-#[derive(Copy, Clone, Debug, Default, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum KeyOrder {
-    /// Bytewise lexicographic order of the keys' deterministic encodings.
-    ///
-    /// This is the order required by the *core deterministic encoding
-    /// requirements* (RFC 8949 §4.2.1) and is the recommended choice for
-    /// new protocols; COSE (RFC 9052) and friends use it.
-    #[default]
-    Bytewise,
-
-    /// Length-first order: keys with shorter encodings sort earlier, and
-    /// keys of equal length sort bytewise.
-    ///
-    /// This is the "Canonical CBOR" ordering of RFC 7049 §3.9, kept in
-    /// RFC 8949 §4.2.3 for backwards compatibility. Use it to interoperate
-    /// with protocols and implementations built on the older rule (for
-    /// example, `ciborium`'s canonical module).
-    LengthFirst,
-}
+use crate::validate::KeyOrder;
 
 impl Value {
     /// Rewrites this value so that encoding it satisfies the *core

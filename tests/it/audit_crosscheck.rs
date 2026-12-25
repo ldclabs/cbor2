@@ -298,6 +298,25 @@ fn crosscheck_decoders_and_encoders_on_generated_items() {
                 "{order:?} {input:x?}"
             );
             if let Some(direct) = direct {
+                let opts = cbor2::ValidateOptions::canonical().with_key_order(order);
+                assert!(
+                    cbor2::validate_slice_with(&direct, &opts).is_ok(),
+                    "canonical output rejected ({order:?}): {direct:x?}"
+                );
+                if order == KeyOrder::Bytewise {
+                    assert!(
+                        cbor2::validate_canonical_slice(&direct).is_ok(),
+                        "canonical slice rejected: {direct:x?}"
+                    );
+                    assert!(
+                        cbor2::canonical_superset(
+                            &direct,
+                            &direct,
+                            cbor2::de::DEFAULT_RECURSION_LIMIT
+                        ),
+                        "canonical superset failed reflexivity: {direct:x?}"
+                    );
+                }
                 let again: Value = cbor2::from_slice(&direct).unwrap();
                 assert_eq!(cbor2::to_canonical_vec_with(&again, order).unwrap(), direct);
             }

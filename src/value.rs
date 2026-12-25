@@ -14,7 +14,7 @@ mod de;
 mod integer;
 mod ser;
 
-pub use canonical::KeyOrder;
+pub use crate::validate::KeyOrder;
 pub(crate) use canonical::{
     serialize_to_vec as canonical_to_vec, serialize_to_vec_into as canonical_to_vec_into,
 };
